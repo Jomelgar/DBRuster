@@ -1,0 +1,27 @@
+[package]
+name = "ferro-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DbRuster: gestor de bases de datos multi-motor, ligero y rápido"
+
+[[bin]]
+name = "dbruster"
+path = "src/main.rs"
+
+[dependencies]
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+chrono.workspace = true
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui_extras = "0.38"
+ferro-core.workspace = true
+ferro-drivers.workspace = true
+ferro-store.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.15"
+serde_json.workspace = true
+sqlparser = "0.64"
+tokio.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# CRT estático para que el .exe sea portable sin redistribuibles

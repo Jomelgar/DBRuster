@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=DbRuster
+GenericName=Database Manager
+Comment=Gestor de bases de datos multi-motor
+Exec=dbruster %F
+TryExec=dbruster
+Icon=dbruster
+Terminal=false
+Categories=Development;Database;Utility;
+Keywords=database;sql;postgresql;mysql;mariadb;sqlite;sqlserver;mongodb;redis;
+StartupWMClass=dev.dbruster.dbruster
