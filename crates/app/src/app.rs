@@ -246,6 +246,9 @@ struct QueryTab {
     lint_sql: String,
     want_rows: usize,
     table: Option<TableTab>,
+    table_edits: HashMap<(usize, usize), table::CellEdit>,
+    table_edit: grid::GridEditState,
+    save_error: Option<String>,
 }
 
 impl QueryTab {
@@ -269,6 +272,8 @@ enum TableUiAction {
     DeleteRow(usize),
     NewColumn,
     AlterTable,
+    Save,
+    Discard,
 }
 
 enum AppEvent {
@@ -282,6 +287,11 @@ enum AppEvent {
         result: Result<Vec<ObjectNode>, String>,
     },
     QueryFinished {
+        tab_id: u64,
+        result: Result<QuerySummary, String>,
+        elapsed_ms: u64,
+    },
+    TableSaved {
         tab_id: u64,
         result: Result<QuerySummary, String>,
         elapsed_ms: u64,
@@ -766,6 +776,52 @@ impl FerroApp {
                     self.run_tab_sql(tab_id, select_sql, ctx);
                 }
             }
+            AppEvent::TableSaved {
+                tab_id,
+                result,
+                elapsed_ms,
+            } => {
+                let Some(idx) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+                    return;
+                };
+                match result {
+                    Ok(summary) => {
+                        let select_sql;
+                        let affected = summary.rows_affected.unwrap_or(0);
+                        {
+                            let tab = &mut self.tabs[idx];
+                            tab.running = false;
+                            tab.started = None;
+                            tab.table_edits.clear();
+                            tab.table_edit = grid::GridEditState::default();
+                            tab.save_error = None;
+                            select_sql = tab.table.as_ref().map(|table| table.select_sql.clone());
+                        }
+                        self.toast(
+                            ToastKind::Success,
+                            format!(
+                                "Cambios guardados · {affected} fila{} afectada{} · {}",
+                                if affected == 1 { "" } else { "s" },
+                                if affected == 1 { "" } else { "s" },
+                                format_elapsed(elapsed_ms)
+                            ),
+                        );
+                        if let Some(select_sql) = select_sql {
+                            self.run_tab_sql(tab_id, select_sql, ctx);
+                        }
+                    }
+                    Err(message) => {
+                        {
+                            let tab = &mut self.tabs[idx];
+                            tab.running = false;
+                            tab.started = None;
+                            tab.save_error = Some(message.clone());
+                        }
+                        self.toast(ToastKind::Error, format!("Error al guardar: {message}"));
+                    }
+                }
+                ctx.request_repaint();
+            }
             AppEvent::DialogTest { result } => {
                 if let Some(dialog) = self.dialog.as_mut() {
                     dialog.testing = false;
@@ -1126,6 +1182,9 @@ impl FerroApp {
             lint_sql: String::new(),
             want_rows: INITIAL_PREFETCH,
             table: None,
+            table_edits: HashMap::new(),
+            table_edit: grid::GridEditState::default(),
+            save_error: None,
         });
         self.active_tab = Some(tab_id);
         if run {
@@ -1414,6 +1473,11 @@ impl FerroApp {
             tab.result = Some(ResultState::default());
             tab.last_executed = sql.clone();
             tab.want_rows = INITIAL_PREFETCH;
+            if tab.table.is_some() {
+                tab.table_edits.clear();
+                tab.table_edit = grid::GridEditState::default();
+                tab.save_error = None;
+            }
         }
         let events_tx = self.events_tx.clone();
         let ctx2 = ctx.clone();
@@ -1430,12 +1494,142 @@ impl FerroApp {
         });
     }
 
+    fn save_table_edits(&mut self, tab_id: u64, ctx: &Context) {
+        let Some(idx) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if self.tabs[idx].table.is_none() {
+            return;
+        }
+        if self.tabs[idx].running {
+            self.toast(ToastKind::Info, "Espera a que termine la operación actual");
+            return;
+        }
+        {
+            let QueryTab {
+                result,
+                table_edit,
+                table_edits,
+                ..
+            } = &mut self.tabs[idx];
+            if let Some(result) = result.as_ref() {
+                grid::commit_cell_edit(table_edit, table_edits, &result.rows);
+            }
+        }
+        let mut error = None;
+        let statements = {
+            let QueryTab {
+                table,
+                result,
+                table_edits,
+                ..
+            } = &self.tabs[idx];
+            let Some(table) = table.as_ref() else {
+                return;
+            };
+            let Some(result) = result.as_ref() else {
+                return;
+            };
+            if result.error.is_some() || result.columns.is_empty() {
+                error = Some("No hay datos de tabla disponibles para guardar".to_string());
+                Vec::new()
+            } else if table_edits.is_empty() {
+                error = Some("No hay cambios pendientes".to_string());
+                Vec::new()
+            } else {
+                match table::updates_from_edits(table, &result.columns, &result.rows, table_edits) {
+                    Ok(statements) => statements,
+                    Err(message) => {
+                        error = Some(message);
+                        Vec::new()
+                    }
+                }
+            }
+        };
+        if let Some(message) = error {
+            if message == "No hay cambios pendientes" {
+                self.toast(ToastKind::Info, message);
+            } else {
+                self.toast(ToastKind::Error, message);
+            }
+            return;
+        }
+        if statements.is_empty() {
+            self.toast(ToastKind::Info, "No hay cambios pendientes");
+            return;
+        }
+        let profile_id = self.tabs[idx].profile_id.clone();
+        let Some(conn) = self
+            .sessions
+            .get(&profile_id)
+            .and_then(|session| session.conn.clone())
+        else {
+            self.toast(
+                ToastKind::Error,
+                "La conexión no está activa; conéctate primero",
+            );
+            return;
+        };
+        {
+            let tab = &mut self.tabs[idx];
+            tab.running = true;
+            tab.started = Some(Instant::now());
+            tab.save_error = None;
+        }
+        let events_tx = self.events_tx.clone();
+        let ctx2 = ctx.clone();
+        let started = Instant::now();
+        self.rt.spawn(async move {
+            let mut affected = 0u64;
+            let mut failure = None;
+            for sql in statements {
+                let (tx, mut rx) = mpsc::channel(64);
+                let outcome = conn.query(&sql, tx).await;
+                while rx.try_recv().is_ok() {}
+                match outcome {
+                    Ok(summary) => {
+                        if let Some(count) = summary.rows_affected {
+                            affected = affected.saturating_add(count);
+                        }
+                    }
+                    Err(err) => {
+                        failure = Some(format!("{sql}\n{}", err.message));
+                        break;
+                    }
+                }
+            }
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let result = match failure {
+                Some(message) => Err(message),
+                None => Ok(QuerySummary {
+                    rows_affected: Some(affected),
+                    message: None,
+                }),
+            };
+            let _ = events_tx.send(AppEvent::TableSaved {
+                tab_id,
+                result,
+                elapsed_ms,
+            });
+            ctx2.request_repaint();
+        });
+    }
+
     fn refresh_tab_results(&mut self, tab_id: u64, ctx: &Context) {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
         if tab.running {
             self.toast(ToastKind::Info, "La consulta todavía está en curso");
+            return;
+        }
+        if tab.table.is_some()
+            && (!tab.table_edits.is_empty() || tab.table_edit.editing.is_some())
+        {
+            self.toast(
+                ToastKind::Info,
+                "Guarda o descarta los cambios pendientes antes de refrescar",
+            );
             return;
         }
         let sql = if let Some(table) = &tab.table {
@@ -1643,6 +1837,9 @@ impl FerroApp {
             lint_sql: String::new(),
             want_rows: INITIAL_PREFETCH,
             table: Some(table),
+            table_edits: HashMap::new(),
+            table_edit: grid::GridEditState::default(),
+            save_error: None,
         });
         self.active_tab = Some(tab_id);
         self.execute_tab(tab_id, false, ctx);
@@ -1726,6 +1923,9 @@ impl FerroApp {
             lint_sql: String::new(),
             want_rows: INITIAL_PREFETCH,
             table: None,
+            table_edits: HashMap::new(),
+            table_edit: grid::GridEditState::default(),
+            save_error: None,
         });
         self.active_tab = Some(new_id);
     }
@@ -3664,6 +3864,10 @@ impl FerroApp {
         let mut request_more = false;
 
         let running = self.tabs[idx].running;
+        let has_pending = !self.tabs[idx].table_edits.is_empty()
+            || self.tabs[idx].table_edit.editing.is_some();
+        let save_error = self.tabs[idx].save_error.clone();
+        let on_accent = Self::on_accent(&palette);
         let selected_row = self.tabs[idx].result.as_ref().and_then(|result| {
             if result.error.is_some() || result.columns.is_empty() {
                 return None;
@@ -3710,11 +3914,30 @@ impl FerroApp {
                             ui.spinner();
                             ui.add(
                                 Label::new(
-                                    RichText::new("Cargando…")
-                                        .small()
-                                        .color(palette.muted),
+                                    RichText::new(if has_pending {
+                                        "Guardando…"
+                                    } else {
+                                        "Cargando…"
+                                    })
+                                    .small()
+                                    .color(palette.muted),
                                 )
                                 .selectable(false),
+                            );
+                        } else if has_pending {
+                            let count = self.tabs[idx].table_edits.len();
+                            let summary = if count == 0 {
+                                "Editando celda…".to_string()
+                            } else {
+                                format!(
+                                    "{} cambio{} sin guardar",
+                                    count,
+                                    if count == 1 { "" } else { "s" }
+                                )
+                            };
+                            ui.add(
+                                Label::new(RichText::new(summary).small().color(palette.accent))
+                                    .selectable(false),
                             );
                         } else if let Some(result) = self.tabs[idx].result.as_ref()
                             && result.error.is_none()
@@ -3740,9 +3963,39 @@ impl FerroApp {
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
+                    let save_enabled = !running && has_pending;
+                    let save_response = ui
+                        .add_enabled(
+                            save_enabled,
+                            Button::new(RichText::new("Guardar (Ctrl+S)").small().color(on_accent))
+                                .fill(if save_enabled { palette.accent } else { palette.surface })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if save_enabled { palette.accent } else { palette.border },
+                                ))
+                                .corner_radius(3),
+                        )
+                        .on_hover_text("Guardar los cambios de celda pendientes (Ctrl+S)");
+                    let save_response = if save_enabled {
+                        save_response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    } else {
+                        save_response
+                    };
+                    if save_response.clicked() {
+                        action = Some(TableUiAction::Save);
+                    }
+                    if table_text_button(
+                        ui,
+                        !running && has_pending,
+                        "Descartar",
+                        "Descartar los cambios pendientes",
+                    ) {
+                        action = Some(TableUiAction::Discard);
+                    }
+                    ui.separator();
                     if table_toolbar_button(
                         ui,
-                        !running,
+                        !running && !has_pending,
                         Icon::Refresh,
                         "Refrescar",
                         "Recargar los datos de la tabla (F5)",
@@ -3752,7 +4005,7 @@ impl FerroApp {
                     ui.separator();
                     if table_text_button(
                         ui,
-                        !running && has_columns,
+                        !running && !has_pending && has_columns,
                         "＋ Nueva fila",
                         "Crear una fila nueva en esta tabla",
                     ) {
@@ -3760,7 +4013,7 @@ impl FerroApp {
                     }
                     if table_text_button(
                         ui,
-                        !running && selected_row.is_some(),
+                        !running && !has_pending && selected_row.is_some(),
                         "Editar fila",
                         "Editar la fila seleccionada en el grid",
                     ) && let Some(row) = selected_row
@@ -3769,7 +4022,7 @@ impl FerroApp {
                     }
                     if table_text_button(
                         ui,
-                        !running && selected_row.is_some(),
+                        !running && !has_pending && selected_row.is_some(),
                         "Eliminar fila",
                         "Eliminar la fila seleccionada en el grid",
                     ) && let Some(row) = selected_row
@@ -3779,7 +4032,7 @@ impl FerroApp {
                     ui.separator();
                     if table_text_button(
                         ui,
-                        !running,
+                        !running && !has_pending,
                         "＋ Nueva columna",
                         "Añadir una columna a la tabla",
                     ) {
@@ -3787,19 +4040,37 @@ impl FerroApp {
                     }
                     if table_text_button(
                         ui,
-                        !running,
+                        !running && !has_pending,
                         "Editar tabla",
                         "Cambiar columnas y tipos de la tabla",
                     ) {
                         action = Some(TableUiAction::AlterTable);
                     }
                 });
+                if let Some(error) = &save_error {
+                    ui.add_space(2.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!("Error al guardar: {error}"))
+                                .small()
+                                .color(palette.danger),
+                        )
+                        .wrap(),
+                    );
+                }
                 ui.add_space(2.0);
             });
 
         let body_height = ui.available_height().max(120.0);
         let has_pending_rows = self.tabs[idx].has_pending_rows();
-        let tab = &mut self.tabs[idx];
+        let QueryTab {
+            result,
+            table_edit,
+            table_edits,
+            rx,
+            want_rows,
+            ..
+        } = &mut self.tabs[idx];
         Frame::new()
             .fill(palette.surface)
             .stroke(Stroke::new(1.0, palette.border))
@@ -3807,9 +4078,9 @@ impl FerroApp {
             .inner_margin(Margin::same(0))
             .show(ui, |ui| {
                 ui.set_min_size(egui::vec2(ui.available_width(), body_height));
-                match &mut tab.result {
+                match result {
                     None => {
-                        if tab.running {
+                        if running {
                             ui.centered_and_justified(|ui| {
                                 ui.spinner();
                             });
@@ -3856,14 +4127,19 @@ impl FerroApp {
                                         });
                                 });
                         } else if !result.columns.is_empty() {
-                            let out = grid::show(
+                            let out = grid::show_editable(
                                 ui,
-                                &format!("table_grid_{}", tab.id),
+                                &format!("table_grid_{}", tab_id),
                                 &result.columns,
                                 &result.rows,
                                 &palette,
                                 &mut result.selected,
                                 has_pending_rows,
+                                grid::GridEditContext {
+                                    state: table_edit,
+                                    edits: table_edits,
+                                    enabled: !running,
+                                },
                             );
                             if let Some(message) = out.toast {
                                 toast = Some(message);
@@ -3871,7 +4147,7 @@ impl FerroApp {
                             if out.needs_more {
                                 request_more = true;
                             }
-                        } else if tab.running {
+                        } else if running {
                             ui.centered_and_justified(|ui| {
                                 ui.spinner();
                             });
@@ -3887,10 +4163,10 @@ impl FerroApp {
                 }
             });
         if request_more
-            && tab.rx.is_some()
-            && !tab.result.as_ref().is_some_and(|r| r.truncated)
+            && rx.is_some()
+            && !result.as_ref().is_some_and(|r| r.truncated)
         {
-            tab.want_rows = (tab.want_rows + PREFETCH_STEP).min(MAX_RESULT_ROWS);
+            *want_rows = (*want_rows + PREFETCH_STEP).min(MAX_RESULT_ROWS);
             ctx.request_repaint();
         }
 
@@ -3960,6 +4236,15 @@ impl FerroApp {
                     false,
                     ctx,
                 );
+            }
+            Some(TableUiAction::Save) => self.save_table_edits(tab_id, ctx),
+            Some(TableUiAction::Discard) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.table_edits.clear();
+                    tab.table_edit = grid::GridEditState::default();
+                    tab.save_error = None;
+                }
+                self.toast(ToastKind::Info, "Cambios descartados");
             }
             None => {}
         }
@@ -4694,6 +4979,7 @@ impl FerroApp {
                     ("Ctrl+W", "Cerrar la pestaña activa"),
                     ("Ctrl+Tab / Ctrl+Shift+Tab", "Siguiente / anterior pestaña"),
                     ("Ctrl+C", "Copiar selección del editor o celdas del grid"),
+                    ("Ctrl+S", "Guardar cambios pendientes en una tabla"),
                     ("Ctrl+Shift+C", "Copiar resultados incluyendo cabeceras"),
                     ("Ctrl+X / Ctrl+V", "Cortar / pegar en el editor"),
                     ("Ctrl+A", "Seleccionar todo (editor o grid)"),
@@ -4738,7 +5024,12 @@ impl FerroApp {
             }
             return;
         }
-        if self.dialog.is_some() || self.picker || self.designer.is_some() {
+        if self.dialog.is_some()
+            || self.picker
+            || self.designer.is_some()
+            || self.row_editor.is_some()
+            || self.pending_row_delete.is_some()
+        {
             return;
         }
         if self.handle_completion_keys(ctx) {
@@ -4756,6 +5047,7 @@ impl FerroApp {
                 egui::Key::R,
             ) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::F5)
         });
+        let save_table = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
         let prev_tab = ctx.input_mut(|i| {
             i.consume_key(
                 egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -4774,6 +5066,12 @@ impl FerroApp {
         let new_connection = ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)
         });
+        if save_table {
+            if let Some(tab_id) = self.active_tab {
+                self.save_table_edits(tab_id, ctx);
+            }
+            return;
+        }
         if refresh_explorer {
             if let Some(profile_id) = self.active_profile_id() {
                 self.refresh_explorer(profile_id, ctx);

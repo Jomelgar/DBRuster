@@ -26,7 +26,6 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
-      target: ${{ steps.meta.outputs.target }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,7 +39,6 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           RUN_NUMBER: ${{ github.run_number }}
-          TARGET_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
         run: |
           if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
             version="${REF_NAME#v}"
@@ -51,10 +49,8 @@ jobs:
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "target=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
           echo "Versión: ${version}"
           echo "Tag: ${tag}"
-          echo "Target: ${TARGET_SHA}"
 
   linux:
     name: Paquetes Linux (deb, rpm, tar.gz, AppImage)
@@ -166,14 +162,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-          TARGET_SHA: ${{ needs.prepare.outputs.target }}
         run: |
           ls -lh artifacts
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" artifacts/* --clobber
           else
             gh release create "${RELEASE_TAG}" artifacts/* \
-              --target "${TARGET_SHA}" \
               --title "DbRuster ${RELEASE_TAG}" \
               --generate-notes
           fi

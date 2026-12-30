@@ -1,10 +1,14 @@
+use std::collections::HashMap;
+
 use eframe::egui::{
-    self, Align, Align2, FontFamily, FontId, Label, Layout, RichText, Sense, Stroke, Ui,
+    self, Align, Align2, FontFamily, FontId, Key, Label, Layout, RichText, Sense, Stroke, TextEdit,
+    Ui,
 };
 use egui_extras::{Column, TableBuilder};
 use ferro_core::{ColumnMeta, Value};
 
 use crate::clipboard;
+use crate::table::CellEdit;
 use crate::theme::Palette;
 
 /// Selección rectangular de celdas del grid.
@@ -47,6 +51,83 @@ impl GridSelection {
             cursor: Some((rows.saturating_sub(1), columns.saturating_sub(1))),
         }
     }
+}
+
+#[derive(Default)]
+pub struct GridEditState {
+    pub editing: Option<(usize, usize)>,
+    pub buffer: String,
+    pub is_null: bool,
+    pub needs_focus: bool,
+}
+
+pub struct GridEditContext<'a> {
+    pub state: &'a mut GridEditState,
+    pub edits: &'a mut HashMap<(usize, usize), CellEdit>,
+    pub enabled: bool,
+}
+
+pub fn start_cell_edit(
+    state: &mut GridEditState,
+    edits: &HashMap<(usize, usize), CellEdit>,
+    rows: &[Vec<Value>],
+    row: usize,
+    col: usize,
+) {
+    let Some(value) = rows.get(row).and_then(|row| row.get(col)) else {
+        return;
+    };
+    state.editing = Some((row, col));
+    if let Some(edit) = edits.get(&(row, col)) {
+        state.buffer = edit.text.clone();
+        state.is_null = edit.is_null;
+    } else if value.is_null() {
+        state.buffer.clear();
+        state.is_null = true;
+    } else {
+        state.buffer = value.display();
+        state.is_null = false;
+    }
+    state.needs_focus = true;
+}
+
+fn cell_matches_original(value: &Value, text: &str, is_null: bool) -> bool {
+    if is_null {
+        value.is_null()
+    } else if value.is_null() {
+        false
+    } else {
+        value.display() == text
+    }
+}
+
+pub fn cancel_cell_edit(state: &mut GridEditState) {
+    state.editing = None;
+    state.needs_focus = false;
+}
+
+pub fn commit_cell_edit(
+    state: &mut GridEditState,
+    edits: &mut HashMap<(usize, usize), CellEdit>,
+    rows: &[Vec<Value>],
+) -> Option<(usize, usize)> {
+    let (row, col) = state.editing.take()?;
+    state.needs_focus = false;
+    let Some(original) = rows.get(row).and_then(|row| row.get(col)) else {
+        return Some((row, col));
+    };
+    if cell_matches_original(original, &state.buffer, state.is_null) {
+        edits.remove(&(row, col));
+    } else {
+        edits.insert(
+            (row, col),
+            CellEdit {
+                text: state.buffer.clone(),
+                is_null: state.is_null,
+            },
+        );
+    }
+    Some((row, col))
 }
 
 fn value_text(value: Option<&Value>) -> String {
@@ -166,6 +247,43 @@ pub fn show(
     selection: &mut GridSelection,
     has_more: bool,
 ) -> GridOutput {
+    show_impl(ui, id_salt, columns, rows, palette, selection, has_more, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_editable(
+    ui: &mut Ui,
+    id_salt: &str,
+    columns: &[ColumnMeta],
+    rows: &[Vec<Value>],
+    palette: &Palette,
+    selection: &mut GridSelection,
+    has_more: bool,
+    edit: GridEditContext<'_>,
+) -> GridOutput {
+    show_impl(
+        ui,
+        id_salt,
+        columns,
+        rows,
+        palette,
+        selection,
+        has_more,
+        Some(edit),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_impl(
+    ui: &mut Ui,
+    id_salt: &str,
+    columns: &[ColumnMeta],
+    rows: &[Vec<Value>],
+    palette: &Palette,
+    selection: &mut GridSelection,
+    has_more: bool,
+    mut edit: Option<GridEditContext<'_>>,
+) -> GridOutput {
     if columns.is_empty() {
         ui.centered_and_justified(|ui| {
             ui.label(RichText::new("La consulta no devolvió columnas").color(palette.muted));
@@ -178,6 +296,11 @@ pub fn show(
     let mut toast: Option<String> = None;
     let shift = ui.input(|i| i.modifiers.shift);
     let total_rows = rows.len() + usize::from(has_more);
+    let edit_enabled = edit.as_ref().is_some_and(|ctx| ctx.enabled);
+    let mut start_edit: Option<(usize, usize)> = None;
+    let mut set_null: Option<(usize, usize)> = None;
+    let mut commit_requested = false;
+    let mut cancel_requested = false;
 
     let table = TableBuilder::new(ui)
         .striped(false)
@@ -314,21 +437,45 @@ pub fn show(
 
                 for c in 0..columns.len() {
                     let value = rows.get(r).and_then(|row| row.get(c));
-                    let text = value.map(Value::display).unwrap_or_default();
-                    let is_null = value.is_none_or(Value::is_null);
+                    let original_text = value.map(Value::display).unwrap_or_default();
+                    let original_is_null = value.is_none_or(Value::is_null);
+                    let pending = edit
+                        .as_ref()
+                        .and_then(|ctx| ctx.edits.get(&(r, c)))
+                        .cloned();
+                    let text = pending
+                        .as_ref()
+                        .map_or_else(|| original_text.clone(), |e| e.text.clone());
+                    let is_null = pending
+                        .as_ref()
+                        .map_or(original_is_null, |e| e.is_null);
                     let numeric = matches!(
                         value,
                         Some(Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Decimal(_))
                     );
-                    let color = value
-                        .map(|v| palette.value_color(v))
-                        .unwrap_or(palette.muted);
+                    let color = if pending.is_some() {
+                        palette.accent
+                    } else {
+                        value
+                            .map(|v| palette.value_color(v))
+                            .unwrap_or(palette.muted)
+                    };
                     let cell_selected = selection.contains(r, c);
                     let is_cursor = selection.cursor == Some((r, c));
+                    let editing_this = edit.as_ref().is_some_and(|ctx| {
+                        ctx.enabled && ctx.state.editing == Some((r, c))
+                    });
                     let (_, response) = row.col(|ui| {
                         let cell_rect = ui.max_rect();
                         if alt_row && !cell_selected {
                             ui.painter().rect_filled(cell_rect, 0.0, palette.row_alt);
+                        }
+                        if pending.is_some() {
+                            ui.painter().rect_filled(
+                                cell_rect,
+                                0.0,
+                                palette.accent.gamma_multiply(if palette.dark { 0.14 } else { 0.10 }),
+                            );
                         }
                         if cell_selected {
                             ui.painter()
@@ -350,30 +497,80 @@ pub fn show(
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        let shown = if is_null {
-                            "NULL".to_string()
+                        if editing_this {
+                            if let Some(ctx) = edit.as_mut() {
+                                let id = ui.make_persistent_id((
+                                    "grid_cell_editor",
+                                    id_salt,
+                                    r,
+                                    c,
+                                ));
+                                let mut text_edit = TextEdit::singleline(&mut ctx.state.buffer)
+                                    .id(id)
+                                    .font(mono.clone())
+                                    .margin(egui::Margin::symmetric(2, 0))
+                                    .desired_width(ui.available_width());
+                                if ctx.state.is_null {
+                                    text_edit = text_edit.hint_text("NULL");
+                                }
+                                let response = ui.add(text_edit);
+                                if ctx.state.needs_focus {
+                                    response.request_focus();
+                                    ctx.state.needs_focus = false;
+                                }
+                                if !ctx.state.buffer.is_empty() {
+                                    ctx.state.is_null = false;
+                                }
+                                if response.has_focus() {
+                                    let enter = ui.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                                    });
+                                    let escape = ui.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, Key::Escape)
+                                    });
+                                    if enter {
+                                        commit_requested = true;
+                                    }
+                                    if escape {
+                                        cancel_requested = true;
+                                    }
+                                }
+                                if response.lost_focus() && !cancel_requested {
+                                    commit_requested = true;
+                                }
+                            }
                         } else {
-                            text.clone()
-                        };
-                        let mut rich = RichText::new(shown).font(mono.clone()).color(color);
-                        if is_null {
-                            rich = rich.italics();
-                        }
-                        let label = if numeric {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let shown = if is_null {
+                                "NULL".to_string()
+                            } else {
+                                text.clone()
+                            };
+                            let mut rich = RichText::new(shown).font(mono.clone()).color(color);
+                            if is_null {
+                                rich = rich.italics();
+                            }
+                            let label = if numeric {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add(Label::new(rich).truncate())
+                                })
+                                .inner
+                            } else {
                                 ui.add(Label::new(rich).truncate())
-                            })
-                            .inner
-                        } else {
-                            ui.add(Label::new(rich).truncate())
-                        };
-                        if !is_null && !text.is_empty() {
-                            label.on_hover_text(&text);
+                            };
+                            if !is_null && !text.is_empty() {
+                                label.on_hover_text(&text);
+                            }
                         }
                     });
+                    if editing_this {
+                        continue;
+                    }
                     let clicked = response.clicked();
                     let secondary = response.secondary_clicked();
-                    if clicked || secondary {
+                    if edit_enabled && response.double_clicked() {
+                        *selection = GridSelection::single(r, c);
+                        start_edit = Some((r, c));
+                    } else if clicked || secondary {
                         if shift
                             && let Some((ar, ac)) = selection.anchor
                         {
@@ -388,7 +585,20 @@ pub fn show(
                         }
                     }
                     let snapshot = *selection;
+                    let mut menu_edit = false;
+                    let mut menu_null = false;
                     response.context_menu(|ui| {
+                        if edit_enabled {
+                            if ui.button("Editar celda").clicked() {
+                                menu_edit = true;
+                                ui.close();
+                            }
+                            if ui.button("Establecer NULL").clicked() {
+                                menu_null = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                        }
                         if ui.button("Copiar celda").clicked() {
                             let copied = cell_text(rows, r, c);
                             clipboard::copy_text(ui.ctx(), copied);
@@ -457,6 +667,12 @@ pub fn show(
                             ui.close();
                         }
                     });
+                    if menu_edit {
+                        start_edit = Some((r, c));
+                    }
+                    if menu_null {
+                        set_null = Some((r, c));
+                    }
                 }
             });
         });
@@ -465,6 +681,36 @@ pub fn show(
     let viewport = scroll_out.inner_rect.height();
     let content = scroll_out.content_size.y;
     let near_bottom = offset + viewport >= content - 260.0;
+    if let Some(ctx) = edit.as_mut() {
+        if cancel_requested {
+            cancel_cell_edit(ctx.state);
+        } else if commit_requested {
+            commit_cell_edit(ctx.state, ctx.edits, rows);
+        }
+        if let Some((row, col)) = set_null {
+            if ctx.state.editing == Some((row, col)) {
+                cancel_cell_edit(ctx.state);
+            }
+            let original_is_null = rows
+                .get(row)
+                .and_then(|row| row.get(col))
+                .is_some_and(Value::is_null);
+            if original_is_null {
+                ctx.edits.remove(&(row, col));
+            } else {
+                ctx.edits.insert(
+                    (row, col),
+                    CellEdit {
+                        text: String::new(),
+                        is_null: true,
+                    },
+                );
+            }
+        }
+        if let Some((row, col)) = start_edit {
+            start_cell_edit(ctx.state, ctx.edits, rows, row, col);
+        }
+    }
     GridOutput {
         toast,
         needs_more: has_more && near_bottom,

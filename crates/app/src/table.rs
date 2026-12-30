@@ -1,5 +1,7 @@
 //! Pestaña de tabla: vista de datos y edición básica de filas (SQL generado).
 
+use std::collections::{BTreeMap, HashMap};
+
 use eframe::egui::{
     self, Align, Button, Context, Frame, Id, Label, Layout, Margin, RichText, ScrollArea, Stroke,
     TextEdit, Window,
@@ -222,6 +224,60 @@ fn column_literal(kind: DriverKind, column: &ColumnMeta, text: &str) -> String {
     sql_string(text)
 }
 
+fn cell_literal(kind: DriverKind, column: &ColumnMeta, text: &str, is_null: bool) -> String {
+    if is_null
+        || (text.is_empty()
+            && (is_numeric_type(&column.type_name) || is_bool_type(&column.type_name)))
+    {
+        "NULL".to_string()
+    } else {
+        column_literal(kind, column, text)
+    }
+}
+
+/// Cambio pendiente de una celda del grid (aún no guardado).
+#[derive(Clone, Debug)]
+pub struct CellEdit {
+    pub text: String,
+    pub is_null: bool,
+}
+
+/// Genera un UPDATE por cada fila con celdas editadas.
+pub fn updates_from_edits(
+    table: &TableTab,
+    columns: &[ColumnMeta],
+    rows: &[Vec<Value>],
+    edits: &HashMap<(usize, usize), CellEdit>,
+) -> Result<Vec<String>, String> {
+    let mut by_row: BTreeMap<usize, BTreeMap<usize, &CellEdit>> = BTreeMap::new();
+    for (&(row, col), edit) in edits {
+        if row >= rows.len() || col >= columns.len() {
+            return Err(
+                "Hay cambios pendientes que ya no coinciden con la tabla actual".to_string(),
+            );
+        }
+        by_row.entry(row).or_default().insert(col, edit);
+    }
+    let mut statements = Vec::with_capacity(by_row.len());
+    for (row_idx, cells) in by_row {
+        let row = &rows[row_idx];
+        let mut assignments = Vec::with_capacity(cells.len());
+        for (col_idx, edit) in cells {
+            let column = &columns[col_idx];
+            let name = quote_ident(table.kind, &column.name);
+            let value = cell_literal(table.kind, column, &edit.text, edit.is_null);
+            assignments.push(format!("{name} = {value}"));
+        }
+        let condition = where_clause(table.kind, columns, row)?;
+        statements.push(format!(
+            "UPDATE {} SET {} WHERE {condition};",
+            table.table_ref(),
+            assignments.join(", ")
+        ));
+    }
+    Ok(statements)
+}
+
 #[derive(Clone, Debug)]
 pub struct RowField {
     pub text: String,
@@ -310,14 +366,12 @@ impl RowEditor {
             .columns
             .get(idx)
             .ok_or_else(|| "Faltan columnas para algunos valores".to_string())?;
-        if field.is_null
-            || (field.text.is_empty()
-                && (is_numeric_type(&column.type_name) || is_bool_type(&column.type_name)))
-        {
-            Ok("NULL".to_string())
-        } else {
-            Ok(column_literal(self.table.kind, column, &field.text))
-        }
+        Ok(cell_literal(
+            self.table.kind,
+            column,
+            &field.text,
+            field.is_null,
+        ))
     }
 
     pub fn sql(&self) -> Result<String, String> {
@@ -545,6 +599,47 @@ mod tests {
         assert_eq!(
             sql,
             "DELETE FROM \"public\".\"users\" WHERE \"id\" IS NULL AND \"name\" = 'O''Reilly';"
+        );
+    }
+
+    #[test]
+    fn updates_cells_grouped_by_row() {
+        let mut edits = HashMap::new();
+        edits.insert(
+            (0, 1),
+            CellEdit {
+                text: "Ana María".to_string(),
+                is_null: false,
+            },
+        );
+        edits.insert(
+            (0, 0),
+            CellEdit {
+                text: "9".to_string(),
+                is_null: false,
+            },
+        );
+        edits.insert(
+            (1, 1),
+            CellEdit {
+                text: String::new(),
+                is_null: true,
+            },
+        );
+        let rows = vec![
+            vec![Value::Int(7), Value::Text("Ana".to_string())],
+            vec![Value::Int(8), Value::Text("Luis".to_string())],
+        ];
+        let statements =
+            updates_from_edits(&table(), &columns(), &rows, &edits).unwrap();
+        assert_eq!(statements.len(), 2);
+        assert_eq!(
+            statements[0],
+            "UPDATE \"public\".\"users\" SET \"id\" = 9, \"name\" = 'Ana María' WHERE \"id\" = 7 AND \"name\" = 'Ana';"
+        );
+        assert_eq!(
+            statements[1],
+            "UPDATE \"public\".\"users\" SET \"name\" = NULL WHERE \"id\" = 8 AND \"name\" = 'Luis';"
         );
     }
 
