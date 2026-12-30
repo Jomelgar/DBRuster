@@ -9,4 +9,5 @@ Icon=dbruster
 Terminal=false
 Categories=Development;Database;Utility;
 Keywords=database;sql;postgresql;mysql;mariadb;sqlite;sqlserver;mongodb;redis;
+MimeType=text/x-sql;application/sql;application/x-sqlite3;application/vnd.sqlite3;
 StartupWMClass=dev.dbruster.dbruster

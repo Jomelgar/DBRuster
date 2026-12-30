@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,8 @@ use crate::clipboard;
 use crate::complete::{self, Completion, SchemaIndex};
 use crate::diagnostics::{self, Diagnostic, Severity};
 use crate::designer::{
-    DesignerAction, TableDesigner, qualifier_from_node_path, qualifier_from_table_path,
+    DesignerAction, TableDesigner, database_from_node_path, qualifier_from_node_path,
+    qualifier_from_table_path, schema_from_node_path,
 };
 use crate::editor;
 use crate::grid::{self, GridSelection};
@@ -35,6 +37,7 @@ const MAX_RESULT_ROWS: usize = 50_000;
 const INITIAL_PREFETCH: usize = 500;
 const PREFETCH_STEP: usize = 1_000;
 const TREE_RENDER_BUDGET: usize = 800;
+const TERMINAL_RESULT_ROWS: usize = 100;
 
 fn editor_id(tab_id: u64) -> Id {
     Id::unique(("dbruster_editor", tab_id))
@@ -216,6 +219,8 @@ struct Session {
     root_loaded: bool,
     tree_error: Option<String>,
     info: String,
+    databases: Vec<String>,
+    schemas: HashMap<String, Vec<String>>,
 }
 
 #[derive(Default)]
@@ -230,9 +235,43 @@ struct ResultState {
     selected: GridSelection,
 }
 
+struct DefinitionPane {
+    node: ObjectNode,
+    text: Option<String>,
+    loading: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct TerminalResultSnapshot {
+    columns: Vec<ColumnMeta>,
+    rows: Vec<Vec<Value>>,
+    total_rows: usize,
+    truncated: bool,
+}
+
+#[derive(Clone)]
+struct TerminalEntry {
+    time: String,
+    tab_id: u64,
+    tab_title: String,
+    database: Option<String>,
+    sql: String,
+    ok: bool,
+    elapsed_ms: u64,
+    rows: usize,
+    messages: Vec<String>,
+    error: Option<String>,
+    result: Option<TerminalResultSnapshot>,
+    selection: GridSelection,
+}
+
 struct QueryTab {
     id: u64,
     profile_id: String,
+    database: Option<String>,
+    schema: Option<String>,
+    file_path: Option<PathBuf>,
     title: String,
     sql: String,
     running: bool,
@@ -246,9 +285,12 @@ struct QueryTab {
     lint_sql: String,
     want_rows: usize,
     table: Option<TableTab>,
+    definition: Option<DefinitionPane>,
+    show_definition: bool,
     table_edits: HashMap<(usize, usize), table::CellEdit>,
     table_edit: grid::GridEditState,
     save_error: Option<String>,
+    console: Vec<String>,
 }
 
 impl QueryTab {
@@ -257,6 +299,67 @@ impl QueryTab {
             .as_ref()
             .is_some_and(|rx| !rx.is_empty() || !rx.is_closed())
     }
+}
+
+fn terminal_entry_from_tab(tab: &QueryTab) -> Option<TerminalEntry> {
+    let state = tab.result.as_ref()?;
+    let is_query_tab = tab.table.is_none() && tab.definition.is_none();
+    let messages = if is_query_tab {
+        tab.console.clone()
+    } else {
+        let mut lines = Vec::new();
+        if let Some(affected) = state.affected {
+            lines.push(format!(
+                "{} fila{} afectada{}",
+                affected,
+                if affected == 1 { "" } else { "s" },
+                if affected == 1 { "" } else { "s" }
+            ));
+        }
+        if let Some(message) = &state.message {
+            lines.push(message.clone());
+        }
+        lines
+    };
+    let error = state.error.clone();
+    if state.columns.is_empty() && error.is_none() && messages.is_empty() {
+        return None;
+    }
+    let result = if error.is_none() && !state.columns.is_empty() {
+        let rows = state
+            .rows
+            .iter()
+            .take(TERMINAL_RESULT_ROWS)
+            .cloned()
+            .collect::<Vec<_>>();
+        Some(TerminalResultSnapshot {
+            columns: state.columns.clone(),
+            rows,
+            total_rows: state.rows.len(),
+            truncated: state.truncated || state.rows.len() > TERMINAL_RESULT_ROWS,
+        })
+    } else {
+        None
+    };
+    let sql = if tab.last_executed.trim().is_empty() {
+        tab.sql.clone()
+    } else {
+        tab.last_executed.clone()
+    };
+    Some(TerminalEntry {
+        time: chrono::Local::now().format("%H:%M:%S").to_string(),
+        tab_id: tab.id,
+        tab_title: tab.title.clone(),
+        database: tab.database.clone(),
+        sql,
+        ok: error.is_none(),
+        elapsed_ms: state.elapsed_ms,
+        rows: state.rows.len(),
+        messages,
+        error,
+        result,
+        selection: GridSelection::default(),
+    })
 }
 
 struct PendingRowDelete {
@@ -274,6 +377,7 @@ enum TableUiAction {
     AlterTable,
     Save,
     Discard,
+    ToggleDefinition,
 }
 
 enum AppEvent {
@@ -296,11 +400,21 @@ enum AppEvent {
         result: Result<QuerySummary, String>,
         elapsed_ms: u64,
     },
+    DefinitionLoaded {
+        tab_id: u64,
+        result: Result<String, String>,
+    },
+    SchemasLoaded {
+        profile_id: String,
+        database: Option<String>,
+        result: Result<Vec<String>, String>,
+    },
     DialogTest {
         result: Result<String, String>,
     },
     AlterColumns {
         profile_id: String,
+        database: Option<String>,
         qualifier: String,
         table_name: String,
         add_column: bool,
@@ -311,6 +425,8 @@ enum AppEvent {
 struct ConnectedInfo {
     conn: Arc<dyn Connection>,
     info: String,
+    databases: Vec<String>,
+    schemas: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -330,6 +446,9 @@ struct Toast {
 enum TopCommand {
     NewConnection,
     NewQuery,
+    OpenFile,
+    SaveQuery,
+    SaveQueryAs,
     CloseTab,
     CloseAll,
     Quit,
@@ -364,6 +483,7 @@ struct ConnectionDialog {
     user: String,
     password: String,
     database: String,
+    show_all_databases: bool,
     save_password: bool,
     testing: bool,
     test_result: Option<Result<String, String>>,
@@ -388,6 +508,7 @@ impl ConnectionDialog {
             user: kind.default_user().to_string(),
             password: String::new(),
             database: String::new(),
+            show_all_databases: false,
             save_password: true,
             testing: false,
             test_result: None,
@@ -409,6 +530,7 @@ impl ConnectionDialog {
             user: profile.user.clone(),
             password: profile.password.clone(),
             database: profile.database.clone(),
+            show_all_databases: profile.show_all_databases,
             save_password: !profile.password.is_empty(),
             testing: false,
             test_result: None,
@@ -455,6 +577,7 @@ impl ConnectionDialog {
                 user: String::new(),
                 password: String::new(),
                 database: path.to_string(),
+                show_all_databases: false,
             });
         }
         let host = self.host.trim();
@@ -478,6 +601,8 @@ impl ConnectionDialog {
             user: self.user.trim().to_string(),
             password: self.password.clone(),
             database: self.database.trim().to_string(),
+            show_all_databases: self.kind == DriverKind::Postgres
+                && self.show_all_databases,
         })
     }
 }
@@ -494,6 +619,7 @@ enum TreeAction {
     NewTable {
         profile_id: String,
         qualifier: String,
+        database: Option<String>,
     },
     NewProfile,
     RefreshTree(String),
@@ -509,10 +635,25 @@ enum TreeAction {
         profile_id: String,
         title: String,
         sql: String,
+        database: Option<String>,
     },
     OpenTable {
         profile_id: String,
         node: ObjectNode,
+    },
+    OpenDefinition {
+        profile_id: String,
+        node: ObjectNode,
+    },
+    BindQueryContext {
+        profile_id: String,
+        database: Option<String>,
+        schema: Option<String>,
+    },
+    NewQueryInContext {
+        profile_id: String,
+        database: Option<String>,
+        schema: Option<String>,
     },
 }
 
@@ -543,6 +684,7 @@ struct CentralActions {
     close_all: bool,
     open_shortcuts: bool,
     toast: Option<String>,
+    schemas_request: Option<(String, Option<String>)>,
 }
 
 pub struct FerroApp {
@@ -569,10 +711,22 @@ pub struct FerroApp {
     tree_filter: String,
     picker_filter: String,
     show_shortcuts: bool,
+    terminal: Vec<TerminalEntry>,
+    show_terminal: bool,
+    selected_result: Option<u64>,
+    pending_open: Option<PathBuf>,
 }
 
 impl FerroApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Handle) -> Self {
+        Self::new_with_file(cc, rt, None)
+    }
+
+    pub fn new_with_file(
+        cc: &eframe::CreationContext<'_>,
+        rt: Handle,
+        initial_file: Option<PathBuf>,
+    ) -> Self {
         theme::setup_fonts(&cc.egui_ctx);
         let palette = Palette::dark();
         theme::apply(&cc.egui_ctx, &palette);
@@ -602,6 +756,10 @@ impl FerroApp {
             tree_filter: String::new(),
             picker_filter: String::new(),
             show_shortcuts: false,
+            terminal: Vec::new(),
+            show_terminal: false,
+            selected_result: None,
+            pending_open: initial_file,
         }
     }
 
@@ -648,10 +806,17 @@ impl FerroApp {
                                 root_loaded: false,
                                 tree_error: None,
                                 info: String::new(),
+                                databases: Vec::new(),
+                                schemas: HashMap::new(),
                             });
                     session.conn = Some(info.conn.clone());
                     session.state = ConnState::Connected;
                     session.info = info.info.clone();
+                    session.databases = info.databases.clone();
+                    session.schemas.clear();
+                    session
+                        .schemas
+                        .insert(String::new(), info.schemas.clone());
                     session.tree.clear();
                     session.root_loaded = false;
                     session.tree_error = None;
@@ -720,27 +885,119 @@ impl FerroApp {
                     let tab = &mut self.tabs[idx];
                     tab.running = false;
                     tab.started = None;
-                    let state = tab.result.get_or_insert_with(ResultState::default);
-                    state.elapsed_ms = elapsed_ms;
-                    match &result {
-                        Ok(summary) => {
-                            if let Some(n) = summary.rows_affected {
-                                state.affected = Some(n);
+                    let mut console_lines = Vec::new();
+                    let (ok, rows) = {
+                        let state = tab.result.get_or_insert_with(ResultState::default);
+                        state.elapsed_ms = elapsed_ms;
+                        match &result {
+                            Ok(summary) => {
+                                if let Some(n) = summary.rows_affected {
+                                    state.affected = Some(n);
+                                    console_lines.push(format!(
+                                        "{} fila{} afectada{}",
+                                        n,
+                                        if n == 1 { "" } else { "s" },
+                                        if n == 1 { "" } else { "s" }
+                                    ));
+                                }
+                                if let Some(message) = &summary.message {
+                                    state.message = Some(message.clone());
+                                    console_lines.push(message.clone());
+                                }
+                                if state.error.is_none() && !state.columns.is_empty() {
+                                    console_lines.push(format!(
+                                        "{} fila{} devuelta{} · {}",
+                                        state.rows.len(),
+                                        if state.rows.len() == 1 { "" } else { "s" },
+                                        if state.rows.len() == 1 { "" } else { "s" },
+                                        format_elapsed(elapsed_ms)
+                                    ));
+                                } else if state.error.is_none() && console_lines.is_empty() {
+                                    console_lines.push(format!(
+                                        "Sentencia ejecutada · {}",
+                                        format_elapsed(elapsed_ms)
+                                    ));
+                                }
                             }
-                            if let Some(message) = &summary.message {
-                                state.message = Some(message.clone());
+                            Err(message) => {
+                                state.error = Some(message.clone());
+                                console_lines.push(format!("Error: {message}"));
                             }
                         }
-                        Err(message) => {
-                            state.error = Some(message.clone());
+                        let ok = result.is_ok() && state.error.is_none();
+                        (ok, state.rows.len())
+                    };
+                    let mut terminal_entry = None;
+                    if tab.table.is_none() && tab.definition.is_none() {
+                        for line in console_lines {
+                            if tab.console.last() != Some(&line) {
+                                tab.console.push(line);
+                            }
                         }
+                        let error = tab
+                            .result
+                            .as_ref()
+                            .and_then(|state| state.error.clone());
+                        let result = tab.result.as_ref().and_then(|state| {
+                            if state.error.is_some() || state.columns.is_empty() {
+                                return None;
+                            }
+                            let rows = state
+                                .rows
+                                .iter()
+                                .take(TERMINAL_RESULT_ROWS)
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            Some(TerminalResultSnapshot {
+                                columns: state.columns.clone(),
+                                rows,
+                                total_rows: state.rows.len(),
+                                truncated: state.truncated
+                                    || state.rows.len() > TERMINAL_RESULT_ROWS,
+                            })
+                        });
+                        terminal_entry = Some(TerminalEntry {
+                            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+                            tab_id,
+                            tab_title: tab.title.clone(),
+                            database: tab.database.clone(),
+                            sql: tab.last_executed.clone(),
+                            ok,
+                            elapsed_ms,
+                            rows,
+                            messages: tab.console.clone(),
+                            error,
+                            result,
+                            selection: GridSelection::default(),
+                        });
                     }
-                    let ok = result.is_ok() && state.error.is_none();
-                    let rows = state.rows.len();
                     let profile_id = tab.profile_id.clone();
-                    (profile_id, tab.last_executed.clone(), ok, rows)
+                    (
+                        profile_id,
+                        tab.last_executed.clone(),
+                        ok,
+                        rows,
+                        terminal_entry,
+                    )
                 };
-                let (profile_id, sql, ok, rows) = history_data;
+                let (profile_id, sql, ok, rows, terminal_entry) = history_data;
+                if let Some(entry) = terminal_entry {
+                    let tab_id = entry.tab_id;
+                    if let Some(pos) = self
+                        .terminal
+                        .iter()
+                        .position(|existing| existing.tab_id == tab_id)
+                    {
+                        self.terminal.remove(pos);
+                    }
+                    self.terminal.push(entry);
+                    if self.terminal.len() > 500 {
+                        let excess = self.terminal.len() - 500;
+                        self.terminal.drain(..excess);
+                    }
+                    self.selected_result = Some(tab_id);
+                    self.show_terminal = true;
+                }
                 let connection = self
                     .store
                     .profile(&profile_id)
@@ -822,6 +1079,35 @@ impl FerroApp {
                 }
                 ctx.request_repaint();
             }
+            AppEvent::SchemasLoaded {
+                profile_id,
+                database,
+                result,
+            } => {
+                if let Some(session) = self.sessions.get_mut(&profile_id) {
+                    session
+                        .schemas
+                        .insert(database.unwrap_or_default(), result.unwrap_or_default());
+                }
+                ctx.request_repaint();
+            }
+            AppEvent::DefinitionLoaded { tab_id, result } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                    && let Some(definition) = tab.definition.as_mut()
+                {
+                    definition.loading = false;
+                    match result {
+                        Ok(text) => {
+                            definition.text = Some(text);
+                            definition.error = None;
+                        }
+                        Err(message) => {
+                            definition.error = Some(message);
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
             AppEvent::DialogTest { result } => {
                 if let Some(dialog) = self.dialog.as_mut() {
                     dialog.testing = false;
@@ -831,6 +1117,7 @@ impl FerroApp {
             }
             AppEvent::AlterColumns {
                 profile_id,
+                database,
                 qualifier,
                 table_name,
                 add_column,
@@ -872,6 +1159,7 @@ impl FerroApp {
                         if add_column {
                             designer.add_empty_column();
                         }
+                        designer.database = database;
                         self.designer = Some(designer);
                     }
                     Err(message) => {
@@ -937,11 +1225,23 @@ impl FerroApp {
                     }
                     Ok(Ok(QueryEvent::Notice(message))) => {
                         let state = tab.result.get_or_insert_with(ResultState::default);
-                        state.message = Some(message);
+                        state.message = Some(message.clone());
+                        if tab.table.is_none() && tab.definition.is_none() {
+                            let line = format!("Aviso: {message}");
+                            if tab.console.last() != Some(&line) {
+                                tab.console.push(line);
+                            }
+                        }
                     }
                     Ok(Err(err)) => {
                         let state = tab.result.get_or_insert_with(ResultState::default);
-                        state.error = Some(err.message);
+                        state.error = Some(err.message.clone());
+                        if tab.table.is_none() && tab.definition.is_none() {
+                            let line = format!("Error: {}", err.message);
+                            if tab.console.last() != Some(&line) {
+                                tab.console.push(line);
+                            }
+                        }
                     }
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -970,6 +1270,8 @@ impl FerroApp {
                 root_loaded: false,
                 tree_error: None,
                 info: String::new(),
+                databases: Vec::new(),
+                schemas: HashMap::new(),
             },
         );
         self.active_session = Some(profile_id.to_string());
@@ -980,7 +1282,14 @@ impl FerroApp {
             let result = match ferro_drivers::connect(&profile).await {
                 Ok(conn) => {
                     let info = conn.server_info();
-                    Ok(ConnectedInfo { conn, info })
+                    let databases = conn.databases().await.unwrap_or_default();
+                    let schemas = conn.schemas(None).await.unwrap_or_default();
+                    Ok(ConnectedInfo {
+                        conn,
+                        info,
+                        databases,
+                        schemas,
+                    })
                 }
                 Err(err) => Err(err.message),
             };
@@ -1070,6 +1379,7 @@ impl FerroApp {
             .map(|p| p.kind)
             .unwrap_or(DriverKind::Sqlite);
         let qualifier = qualifier_from_table_path(kind, &table.path);
+        let database = database_from_node_path(kind, &table.path);
         let tx = self.events_tx.clone();
         let ctx2 = ctx.clone();
         self.rt.spawn(async move {
@@ -1079,6 +1389,7 @@ impl FerroApp {
                 .map_err(|err| err.message);
             let _ = tx.send(AppEvent::AlterColumns {
                 profile_id,
+                database,
                 qualifier,
                 table_name,
                 add_column,
@@ -1164,11 +1475,40 @@ impl FerroApp {
         run: bool,
         ctx: &Context,
     ) {
+        self.create_tab_with_context(profile_id, title, sql, run, None, None, ctx);
+    }
+
+    fn create_tab_with_database(
+        &mut self,
+        profile_id: String,
+        title: String,
+        sql: String,
+        run: bool,
+        database: Option<String>,
+        ctx: &Context,
+    ) {
+        self.create_tab_with_context(profile_id, title, sql, run, database, None, ctx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_tab_with_context(
+        &mut self,
+        profile_id: String,
+        title: String,
+        sql: String,
+        run: bool,
+        database: Option<String>,
+        schema: Option<String>,
+        ctx: &Context,
+    ) {
         let tab_id = self.next_tab;
         self.next_tab += 1;
         self.tabs.push(QueryTab {
             id: tab_id,
             profile_id: profile_id.clone(),
+            database,
+            schema,
+            file_path: None,
             title,
             sql,
             running: false,
@@ -1182,9 +1522,12 @@ impl FerroApp {
             lint_sql: String::new(),
             want_rows: INITIAL_PREFETCH,
             table: None,
+            definition: None,
+            show_definition: true,
             table_edits: HashMap::new(),
             table_edit: grid::GridEditState::default(),
             save_error: None,
+            console: Vec::new(),
         });
         self.active_tab = Some(tab_id);
         if run {
@@ -1203,11 +1546,176 @@ impl FerroApp {
         }
     }
 
+    fn spawn_definition_load(&mut self, tab_id: u64, node: ObjectNode, ctx: &Context) {
+        let Some(profile_id) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.profile_id.clone())
+        else {
+            return;
+        };
+        let Some(conn) = self
+            .sessions
+            .get(&profile_id)
+            .and_then(|session| session.conn.clone())
+        else {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                && let Some(definition) = tab.definition.as_mut()
+            {
+                definition.loading = false;
+                definition.error = Some("La conexión no está activa".to_string());
+            }
+            return;
+        };
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id)
+            && let Some(definition) = tab.definition.as_mut()
+        {
+            definition.loading = true;
+            definition.error = None;
+        }
+        let tx = self.events_tx.clone();
+        let ctx2 = ctx.clone();
+        self.rt.spawn(async move {
+            let result = conn
+                .definition(&node)
+                .await
+                .map_err(|err| err.message);
+            let _ = tx.send(AppEvent::DefinitionLoaded { tab_id, result });
+            ctx2.request_repaint();
+        });
+    }
+
+    fn reload_definition(&mut self, tab_id: u64, ctx: &Context) {
+        let Some(node) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.definition.as_ref().map(|def| def.node.clone()))
+        else {
+            return;
+        };
+        self.spawn_definition_load(tab_id, node, ctx);
+    }
+
+    fn request_schemas(
+        &mut self,
+        profile_id: String,
+        database: Option<String>,
+        ctx: &Context,
+    ) {
+        if profile_id.is_empty() {
+            return;
+        }
+        let key = database.clone().unwrap_or_default();
+        let Some(conn) = self
+            .sessions
+            .get(&profile_id)
+            .and_then(|session| session.conn.clone())
+        else {
+            return;
+        };
+        let already = self
+            .sessions
+            .get(&profile_id)
+            .is_some_and(|session| session.schemas.contains_key(&key));
+        if already {
+            return;
+        }
+        if let Some(session) = self.sessions.get_mut(&profile_id) {
+            session.schemas.insert(key, Vec::new());
+        }
+        let tx = self.events_tx.clone();
+        let ctx2 = ctx.clone();
+        self.rt.spawn(async move {
+            let result = conn
+                .schemas(database.as_deref())
+                .await
+                .map_err(|err| err.message);
+            let _ = tx.send(AppEvent::SchemasLoaded {
+                profile_id,
+                database,
+                result,
+            });
+            ctx2.request_repaint();
+        });
+    }
+
+    fn open_definition_tab(&mut self, profile_id: String, node: ObjectNode, ctx: &Context) {
+        let connected = self
+            .sessions
+            .get(&profile_id)
+            .is_some_and(|session| session.conn.is_some());
+        if !connected {
+            self.toast(
+                ToastKind::Error,
+                "Conéctate a la conexión para ver la definición",
+            );
+            return;
+        }
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            tab.profile_id == profile_id
+                && tab.table.is_none()
+                && tab
+                    .definition
+                    .as_ref()
+                    .is_some_and(|definition| definition.node.path == node.path)
+        }) {
+            self.active_tab = Some(tab.id);
+            return;
+        }
+        let kind = self
+            .store
+            .profile(&profile_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(DriverKind::Sqlite);
+        let database = database_from_node_path(kind, &node.path);
+        let tab_id = self.next_tab;
+        self.next_tab += 1;
+        self.tabs.push(QueryTab {
+            id: tab_id,
+            profile_id,
+            database,
+            schema: None,
+            file_path: None,
+            title: node.name.clone(),
+            sql: String::new(),
+            running: false,
+            rx: None,
+            result: None,
+            started: None,
+            last_executed: String::new(),
+            completion: None,
+            last_sql: String::new(),
+            diagnostics: Vec::new(),
+            lint_sql: String::new(),
+            want_rows: INITIAL_PREFETCH,
+            table: None,
+            definition: Some(DefinitionPane {
+                node: node.clone(),
+                text: None,
+                loading: true,
+                error: None,
+            }),
+            show_definition: true,
+            table_edits: HashMap::new(),
+            table_edit: grid::GridEditState::default(),
+            save_error: None,
+            console: Vec::new(),
+        });
+        self.active_tab = Some(tab_id);
+        self.spawn_definition_load(tab_id, node, ctx);
+    }
+
     fn new_query_tab(&mut self, ctx: &Context) {
-        let profile_id = self
+        let active = self
             .active_tab
-            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
-            .map(|t| t.profile_id.clone())
+            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id));
+        let database = active.and_then(|tab| tab.database.clone());
+        let schema = active.and_then(|tab| tab.schema.clone());
+        let profile_id = active
+            .map(|tab| tab.profile_id.clone())
+            .filter(|profile_id| !profile_id.is_empty())
             .or_else(|| self.active_session.clone())
             .or_else(|| self.store.profiles().first().map(|p| p.id.clone()));
         let Some(profile_id) = profile_id else {
@@ -1216,13 +1724,21 @@ impl FerroApp {
         };
         self.query_counter += 1;
         let title = format!("Consulta {}", self.query_counter);
-        self.create_tab(profile_id, title, String::new(), false, ctx);
+        self.create_tab_with_context(profile_id, title, String::new(), false, database, schema, ctx);
+    }
+
+    fn focus_tab(&mut self, tab_id: u64) {
+        self.active_tab = Some(tab_id);
+        if self.terminal.iter().any(|entry| entry.tab_id == tab_id) {
+            self.selected_result = Some(tab_id);
+        }
     }
 
     fn active_profile_id(&self) -> Option<String> {
         self.active_tab
             .and_then(|id| self.tabs.iter().find(|t| t.id == id))
             .map(|t| t.profile_id.clone())
+            .filter(|profile_id| !profile_id.is_empty())
             .or_else(|| self.active_session.clone())
     }
 
@@ -1249,7 +1765,7 @@ impl FerroApp {
             .unwrap_or_default()
     }
 
-    fn open_new_table(&mut self, profile_id: String, qualifier: String) {
+    fn open_new_table(&mut self, profile_id: String, qualifier: String, database: Option<String>) {
         let Some(profile) = self.store.profile(&profile_id).cloned() else {
             self.toast(ToastKind::Error, "El perfil ya no existe");
             return;
@@ -1277,7 +1793,9 @@ impl FerroApp {
         } else {
             qualifier
         };
-        self.designer = Some(TableDesigner::new(profile_id, profile.kind, qualifier));
+        let mut designer = TableDesigner::new(profile_id, profile.kind, qualifier);
+        designer.database = database;
+        self.designer = Some(designer);
     }
 
     fn cycle_tab(&mut self, forward: bool) {
@@ -1294,7 +1812,7 @@ impl FerroApp {
         } else {
             (current + len - 1) % len
         };
-        self.active_tab = Some(self.tabs[next].id);
+        self.focus_tab(self.tabs[next].id);
     }
 
     fn close_all_tabs(&mut self) {
@@ -1449,6 +1967,8 @@ impl FerroApp {
             return;
         }
         let profile_id = self.tabs[idx].profile_id.clone();
+        let database = self.tabs[idx].database.clone();
+        let schema = self.tabs[idx].schema.clone();
         let Some(conn) = self
             .sessions
             .get(&profile_id)
@@ -1478,12 +1998,17 @@ impl FerroApp {
                 tab.table_edit = grid::GridEditState::default();
                 tab.save_error = None;
             }
+            if tab.table.is_none() && tab.definition.is_none() {
+                tab.console.clear();
+            }
         }
         let events_tx = self.events_tx.clone();
         let ctx2 = ctx.clone();
         let started = Instant::now();
         self.rt.spawn(async move {
-            let result = conn.query(&sql, tx).await;
+            let result = conn
+                .query_in_schema(database.as_deref(), schema.as_deref(), &sql, tx)
+                .await;
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let _ = events_tx.send(AppEvent::QueryFinished {
                 tab_id,
@@ -1559,6 +2084,7 @@ impl FerroApp {
             return;
         }
         let profile_id = self.tabs[idx].profile_id.clone();
+        let database = self.tabs[idx].database.clone();
         let Some(conn) = self
             .sessions
             .get(&profile_id)
@@ -1584,7 +2110,7 @@ impl FerroApp {
             let mut failure = None;
             for sql in statements {
                 let (tx, mut rx) = mpsc::channel(64);
-                let outcome = conn.query(&sql, tx).await;
+                let outcome = conn.query_in(database.as_deref(), &sql, tx).await;
                 while rx.try_recv().is_ok() {}
                 match outcome {
                     Ok(summary) => {
@@ -1621,6 +2147,10 @@ impl FerroApp {
         };
         if tab.running {
             self.toast(ToastKind::Info, "La consulta todavía está en curso");
+            return;
+        }
+        if tab.table.is_none() && tab.definition.is_some() {
+            self.reload_definition(tab_id, ctx);
             return;
         }
         if tab.table.is_some()
@@ -1779,9 +2309,18 @@ impl FerroApp {
             self.toast(ToastKind::Error, "El perfil ya no existe");
             return;
         };
-        if !profile.kind.is_sql() || node.kind != ObjectKind::Table {
+        let is_data_object = matches!(node.kind, ObjectKind::Table | ObjectKind::View);
+        if !profile.kind.is_sql() || !is_data_object {
+            let database = database_from_node_path(profile.kind, &node.path);
             if let Some(preview) = &node.preview {
-                self.create_tab(profile_id, node.name, preview.clone(), true, ctx);
+                self.create_tab_with_database(
+                    profile_id,
+                    node.name,
+                    preview.clone(),
+                    true,
+                    database,
+                    ctx,
+                );
             }
             return;
         }
@@ -1797,6 +2336,7 @@ impl FerroApp {
             return;
         }
         let qualifier = qualifier_from_table_path(profile.kind, &node.path);
+        let database = database_from_node_path(profile.kind, &node.path);
         if let Some(tab) = self.tabs.iter().find(|tab| {
             tab.profile_id == profile_id
                 && tab
@@ -1812,11 +2352,14 @@ impl FerroApp {
             .preview
             .clone()
             .unwrap_or_else(|| format!("SELECT * FROM {table_ref}"));
+        let read_only = node.kind == ObjectKind::View;
         let table = TableTab::new(
-            node.path,
+            node.path.clone(),
             node.name.clone(),
             qualifier,
             profile.kind,
+            database.clone(),
+            read_only,
             select_sql.clone(),
         );
         let tab_id = self.next_tab;
@@ -1824,7 +2367,10 @@ impl FerroApp {
         self.tabs.push(QueryTab {
             id: tab_id,
             profile_id,
-            title: node.name,
+            database,
+            schema: None,
+            file_path: None,
+            title: node.name.clone(),
             sql: select_sql,
             running: false,
             rx: None,
@@ -1837,12 +2383,21 @@ impl FerroApp {
             lint_sql: String::new(),
             want_rows: INITIAL_PREFETCH,
             table: Some(table),
+            definition: Some(DefinitionPane {
+                node: node.clone(),
+                text: None,
+                loading: true,
+                error: None,
+            }),
+            show_definition: true,
             table_edits: HashMap::new(),
             table_edit: grid::GridEditState::default(),
             save_error: None,
+            console: Vec::new(),
         });
         self.active_tab = Some(tab_id);
         self.execute_tab(tab_id, false, ctx);
+        self.spawn_definition_load(tab_id, node, ctx);
     }
 
     fn editor_select_all(&mut self, ctx: &Context, tab_id: u64) {
@@ -1903,13 +2458,22 @@ impl FerroApp {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
-        let (profile_id, sql, title) = (tab.profile_id.clone(), tab.sql.clone(), tab.title.clone());
+        let (profile_id, sql, title, database, schema) = (
+            tab.profile_id.clone(),
+            tab.sql.clone(),
+            tab.title.clone(),
+            tab.database.clone(),
+            tab.schema.clone(),
+        );
         let new_id = self.next_tab;
         self.next_tab += 1;
         let title = format!("{title} (copia)");
         self.tabs.push(QueryTab {
             id: new_id,
             profile_id,
+            database,
+            schema,
+            file_path: None,
             title,
             sql,
             running: false,
@@ -1923,9 +2487,12 @@ impl FerroApp {
             lint_sql: String::new(),
             want_rows: INITIAL_PREFETCH,
             table: None,
+            definition: None,
+            show_definition: true,
             table_edits: HashMap::new(),
             table_edit: grid::GridEditState::default(),
             save_error: None,
+            console: Vec::new(),
         });
         self.active_tab = Some(new_id);
     }
@@ -1966,6 +2533,206 @@ impl FerroApp {
                 format!("Exportado a {}", path.display()),
             ),
             Err(err) => self.toast(ToastKind::Error, format!("No se pudo exportar: {err}")),
+        }
+    }
+
+    fn open_file_dialog(&mut self, ctx: &Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Consultas SQL y bases SQLite",
+                &["sql", "db", "sqlite", "sqlite3", "db3"],
+            )
+            .add_filter("Consultas SQL", &["sql"])
+            .add_filter("Bases SQLite", &["db", "sqlite", "sqlite3", "db3"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.open_file_path(path, ctx);
+    }
+
+    fn open_file_path(&mut self, path: PathBuf, ctx: &Context) {
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match extension.as_str() {
+            "sql" => self.open_sql_file(path, ctx),
+            "db" | "sqlite" | "sqlite3" | "db3" => self.open_sqlite_file(path, ctx),
+            _ => self.toast(
+                ToastKind::Error,
+                "Archivo no soportado: abre un .sql o una base SQLite (.db, .sqlite, .sqlite3, .db3)",
+            ),
+        }
+    }
+
+    fn open_sql_file(&mut self, path: PathBuf, _ctx: &Context) {
+        let sql = match std::fs::read_to_string(&path) {
+            Ok(sql) => sql,
+            Err(err) => {
+                self.toast(
+                    ToastKind::Error,
+                    format!("No se pudo leer {}: {err}", path.display()),
+                );
+                return;
+            }
+        };
+        let profile_id = self
+            .active_profile_id()
+            .or_else(|| self.store.profiles().first().map(|profile| profile.id.clone()))
+            .unwrap_or_default();
+        let database = self
+            .active_tab
+            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
+            .and_then(|tab| tab.database.clone());
+        let schema = self
+            .active_tab
+            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
+            .and_then(|tab| tab.schema.clone());
+        let title = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Consulta.sql")
+            .to_string();
+        let tab_id = self.next_tab;
+        self.next_tab += 1;
+        self.tabs.push(QueryTab {
+            id: tab_id,
+            profile_id,
+            database,
+            schema,
+            file_path: Some(path.clone()),
+            title,
+            sql,
+            running: false,
+            rx: None,
+            result: None,
+            started: None,
+            last_executed: String::new(),
+            completion: None,
+            last_sql: String::new(),
+            diagnostics: Vec::new(),
+            lint_sql: String::new(),
+            want_rows: INITIAL_PREFETCH,
+            table: None,
+            definition: None,
+            show_definition: true,
+            table_edits: HashMap::new(),
+            table_edit: grid::GridEditState::default(),
+            save_error: None,
+            console: Vec::new(),
+        });
+        self.active_tab = Some(tab_id);
+        self.toast(
+            ToastKind::Success,
+            format!("Consulta abierta: {}", path.display()),
+        );
+    }
+
+    fn open_sqlite_file(&mut self, path: PathBuf, ctx: &Context) {
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !canonical.is_file() {
+            self.toast(
+                ToastKind::Error,
+                format!("No se encontró el archivo {}", path.display()),
+            );
+            return;
+        }
+        let path_string = canonical.to_string_lossy().into_owned();
+        let existing = self
+            .store
+            .profiles()
+            .iter()
+            .find(|profile| {
+                profile.kind == DriverKind::Sqlite
+                    && std::fs::canonicalize(Path::new(&profile.database))
+                        .map(|stored| stored == canonical)
+                        .unwrap_or_else(|_| profile.database == path_string)
+            })
+            .map(|profile| profile.id.clone());
+        let profile_id = if let Some(id) = existing {
+            id
+        } else {
+            let name = canonical
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or("SQLite")
+                .to_string();
+            let mut config = ConnectionConfig::new(name, DriverKind::Sqlite);
+            config.database = path_string;
+            let id = config.id.clone();
+            if let Err(err) = self.store.upsert_profile(config, false) {
+                self.toast(ToastKind::Error, err.to_string());
+                return;
+            }
+            id
+        };
+        self.connect_profile(&profile_id, ctx);
+        self.toast(
+            ToastKind::Success,
+            format!("Abriendo SQLite: {}", path.display()),
+        );
+    }
+
+    fn save_query_tab(&mut self, tab_id: u64, ctx: &Context, save_as: bool) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if tab.table.is_some() || tab.definition.is_some() {
+            return;
+        }
+        let sql = tab.sql.clone();
+        let current_path = tab.file_path.clone();
+        let target = if !save_as && current_path.is_some() {
+            current_path
+        } else {
+            let default_name = current_path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    let title = tab.title.trim();
+                    if title.is_empty() {
+                        "consulta.sql".to_string()
+                    } else if title.to_ascii_lowercase().ends_with(".sql") {
+                        title.to_string()
+                    } else {
+                        format!("{title}.sql")
+                    }
+                });
+            let dialog = rfd::FileDialog::new()
+                .add_filter("SQL", &["sql"])
+                .set_file_name(default_name);
+            match dialog.save_file() {
+                Some(path) => Some(path),
+                None => {
+                    let _ = ctx;
+                    return;
+                }
+            }
+        };
+        let Some(path) = target else {
+            return;
+        };
+        match std::fs::write(&path, sql) {
+            Ok(()) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.file_path = Some(path.clone());
+                    if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                        tab.title = name.to_string();
+                    }
+                }
+                self.toast(
+                    ToastKind::Success,
+                    format!("Consulta guardada en {}", path.display()),
+                );
+            }
+            Err(err) => self.toast(
+                ToastKind::Error,
+                format!("No se pudo guardar la consulta: {err}"),
+            ),
         }
     }
 
@@ -2025,6 +2792,12 @@ impl FerroApp {
                 .and_then(|t| t.result.as_ref())
                 .is_some_and(|r| !r.columns.is_empty())
         });
+        let can_save_query = self.active_tab.is_some_and(|id| {
+            self.tabs
+                .iter()
+                .find(|t| t.id == id)
+                .is_some_and(|t| t.table.is_none() && t.definition.is_none())
+        });
         let mut command: Option<TopCommand> = None;
 
         egui::Panel::top("topbar")
@@ -2057,6 +2830,28 @@ impl FerroApp {
                         }
                         if ui.button("Nueva consulta").clicked() {
                             command = Some(TopCommand::NewQuery);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Abrir archivo (.sql / SQLite)…").clicked() {
+                            command = Some(TopCommand::OpenFile);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(can_save_query, Button::new("Guardar consulta (Ctrl+S)"))
+                            .clicked()
+                        {
+                            command = Some(TopCommand::SaveQuery);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                can_save_query,
+                                Button::new("Guardar consulta como… (Ctrl+Shift+S)"),
+                            )
+                            .clicked()
+                        {
+                            command = Some(TopCommand::SaveQueryAs);
                             ui.close();
                         }
                         ui.separator();
@@ -2356,6 +3151,17 @@ impl FerroApp {
         match command {
             TopCommand::NewConnection => self.picker = true,
             TopCommand::NewQuery => self.new_query_tab(ctx),
+            TopCommand::OpenFile => self.open_file_dialog(ctx),
+            TopCommand::SaveQuery => {
+                if let Some(id) = tab_id {
+                    self.save_query_tab(id, ctx, false);
+                }
+            }
+            TopCommand::SaveQueryAs => {
+                if let Some(id) = tab_id {
+                    self.save_query_tab(id, ctx, true);
+                }
+            }
             TopCommand::CloseTab => {
                 if let Some(id) = tab_id {
                     self.close_tab(id);
@@ -2420,7 +3226,7 @@ impl FerroApp {
             }
             TopCommand::NewTable => {
                 if let Some(profile_id) = self.active_profile_id() {
-                    self.open_new_table(profile_id, String::new());
+                    self.open_new_table(profile_id, String::new(), None);
                 }
             }
             TopCommand::ExportCsv => self.export_active(false),
@@ -2503,6 +3309,30 @@ impl FerroApp {
                             )
                             .selectable(false),
                         );
+                        ui.separator();
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(format!(
+                                        "Resultados ({})",
+                                        self.terminal.len()
+                                    ))
+                                    .small()
+                                    .color(if self.show_terminal {
+                                        palette.accent
+                                    } else {
+                                        palette.muted
+                                    }),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(
+                                "Mostrar los resultados globales (Ctrl+J)",
+                            )
+                            .clicked()
+                        {
+                            self.show_terminal = !self.show_terminal;
+                        }
                     });
                 });
             });
@@ -2815,6 +3645,7 @@ impl FerroApp {
                                                 actions.push(TreeAction::NewTable {
                                                     profile_id: profile.id.clone(),
                                                     qualifier: String::new(),
+                                                    database: None,
                                                 });
                                             }
                                             if ui
@@ -2946,7 +3777,8 @@ impl FerroApp {
                 TreeAction::NewTable {
                     profile_id,
                     qualifier,
-                } => self.open_new_table(profile_id, qualifier),
+                    database,
+                } => self.open_new_table(profile_id, qualifier, database),
                 TreeAction::NewProfile => self.picker = true,
                 TreeAction::RefreshTree(profile_id) => self.refresh_explorer(profile_id, ctx),
                 TreeAction::ToggleNode { profile_id, node } => {
@@ -2959,11 +3791,78 @@ impl FerroApp {
                     profile_id,
                     title,
                     sql,
+                    database,
                 } => {
-                    self.create_tab(profile_id, title, sql, true, ctx);
+                    self.create_tab_with_database(profile_id, title, sql, true, database, ctx);
                 }
                 TreeAction::OpenTable { profile_id, node } => {
                     self.open_table_tab(profile_id, node, ctx);
+                }
+                TreeAction::OpenDefinition { profile_id, node } => {
+                    self.open_definition_tab(profile_id, node, ctx);
+                }
+                TreeAction::BindQueryContext {
+                    profile_id,
+                    database,
+                    schema,
+                } => {
+                    let Some(tab_id) = self.active_tab else {
+                        self.toast(
+                            ToastKind::Info,
+                            "Abre una consulta SQL para vincularla a este contexto",
+                        );
+                        continue;
+                    };
+                    let is_query = self.tabs.iter().find(|tab| tab.id == tab_id).is_some_and(
+                        |tab| tab.table.is_none() && tab.definition.is_none(),
+                    );
+                    if !is_query {
+                        self.toast(
+                            ToastKind::Info,
+                            "La pestaña activa no es una consulta SQL",
+                        );
+                        continue;
+                    }
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                        tab.profile_id = profile_id.clone();
+                        tab.database = database.clone();
+                        tab.schema = schema.clone();
+                    }
+                    self.request_schemas(profile_id, database.clone(), ctx);
+                    let mut context = Vec::new();
+                    if let Some(database) = database {
+                        context.push(database);
+                    }
+                    if let Some(schema) = schema {
+                        context.push(schema);
+                    }
+                    let label = if context.is_empty() {
+                        "la conexión actual".to_string()
+                    } else {
+                        context.join(" · ")
+                    };
+                    self.toast(
+                        ToastKind::Success,
+                        format!("Consulta vinculada a {label}"),
+                    );
+                }
+                TreeAction::NewQueryInContext {
+                    profile_id,
+                    database,
+                    schema,
+                } => {
+                    self.query_counter += 1;
+                    let title = format!("Consulta {}", self.query_counter);
+                    self.create_tab_with_context(
+                        profile_id.clone(),
+                        title,
+                        String::new(),
+                        false,
+                        database.clone(),
+                        schema,
+                        ctx,
+                    );
+                    self.request_schemas(profile_id, database, ctx);
                 }
             }
         }
@@ -3214,7 +4113,7 @@ impl FerroApp {
                         });
                 });
                 if let Some(id) = switch_to {
-                    self.active_tab = Some(id);
+                    self.focus_tab(id);
                 }
                 if let Some(id) = close_tab {
                     self.close_tab(id);
@@ -3242,7 +4141,13 @@ impl FerroApp {
                 let profile_name = profile
                     .as_ref()
                     .map(|p| p.name.clone())
-                    .unwrap_or_else(|| "(perfil eliminado)".to_string());
+                    .unwrap_or_else(|| {
+                        if profile_id.is_empty() {
+                            "Sin conexión".to_string()
+                        } else {
+                            "(perfil eliminado)".to_string()
+                        }
+                    });
                 let kind = profile
                     .as_ref()
                     .map(|p| p.kind)
@@ -3256,20 +4161,33 @@ impl FerroApp {
                     .get(&profile_id)
                     .map(|s| schema_from_tree(&s.tree))
                     .unwrap_or_default();
+                let databases = self
+                    .sessions
+                    .get(&profile_id)
+                    .map(|s| s.databases.clone())
+                    .unwrap_or_default();
+                let schema_key = self.tabs[idx].database.clone().unwrap_or_default();
+                let schemas = self
+                    .sessions
+                    .get(&profile_id)
+                    .and_then(|session| session.schemas.get(&schema_key))
+                    .cloned()
+                    .unwrap_or_default();
+                let profiles = self.store.profiles().to_vec();
 
                 if self.tabs[idx].table.is_some() {
                     self.ui_table_tab(ui, ctx, idx);
+                } else if self.tabs[idx].definition.is_some() {
+                    self.ui_definition_tab(ui, ctx, idx);
                 } else {
                 // Editor
                 let mut diag_jump: Option<(usize, usize)> = None;
-                let editor_out = egui::Panel::top("editor_area")
-                    .resizable(true)
-                    .default_size(270.0)
-                    .min_size(140.0)
-                    .max_size(620.0)
-                    .frame(Frame::new().fill(palette.bg))
-                    .show(ui, |ui| {
-                        let tab = &mut self.tabs[idx];
+                let editor_out = ui
+                    .allocate_ui_with_layout(
+                        ui.available_size(),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            let tab = &mut self.tabs[idx];
                         ui.horizontal(|ui| {
                             let exec_text = if tab.running {
                                 "Ejecutando…"
@@ -3396,6 +4314,141 @@ impl FerroApp {
                                             .on_hover_text("Sin conexión activa para este perfil");
                                     }
                                 }
+                                let default_db = profile
+                                    .as_ref()
+                                    .map(|p| p.database.trim().to_string())
+                                    .unwrap_or_default();
+                                let db_label = tab.database.clone().unwrap_or_else(|| {
+                                    if default_db.is_empty() {
+                                        "actual".to_string()
+                                    } else {
+                                        default_db.clone()
+                                    }
+                                });
+                                let schema_label = tab
+                                    .schema
+                                    .clone()
+                                    .unwrap_or_else(|| "actual".to_string());
+                                ui.menu_button(
+                                    RichText::new(format!(
+                                        "Contexto: {profile_name} · {db_label} · {schema_label} ▾"
+                                    ))
+                                    .small()
+                                    .color(palette.text),
+                                    |ui| {
+                                        ui.set_min_width(260.0);
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new("Conexión")
+                                                    .small()
+                                                    .color(palette.muted),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        for connection in &profiles {
+                                            let selected = connection.id == tab.profile_id;
+                                            if ui
+                                                .selectable_label(selected, &connection.name)
+                                                .clicked()
+                                            {
+                                                tab.profile_id = connection.id.clone();
+                                                tab.database = None;
+                                                tab.schema = None;
+                                                actions.schemas_request = Some((
+                                                    connection.id.clone(),
+                                                    None,
+                                                ));
+                                                ui.close();
+                                            }
+                                        }
+                                        ui.separator();
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new("Base de datos")
+                                                    .small()
+                                                    .color(palette.muted),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        if ui
+                                            .selectable_label(
+                                                tab.database.is_none(),
+                                                "Base por defecto del perfil",
+                                            )
+                                            .clicked()
+                                        {
+                                            tab.database = None;
+                                            tab.schema = None;
+                                            actions.schemas_request = Some((
+                                                tab.profile_id.clone(),
+                                                None,
+                                            ));
+                                            ui.close();
+                                        }
+                                        for database in &databases {
+                                            let selected = tab.database.as_deref()
+                                                == Some(database.as_str());
+                                            if ui
+                                                .selectable_label(selected, database)
+                                                .clicked()
+                                            {
+                                                tab.database = Some(database.clone());
+                                                tab.schema = None;
+                                                actions.schemas_request = Some((
+                                                    tab.profile_id.clone(),
+                                                    Some(database.clone()),
+                                                ));
+                                                ui.close();
+                                            }
+                                        }
+                                        ui.separator();
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new("Esquema")
+                                                    .small()
+                                                    .color(palette.muted),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        if ui
+                                            .selectable_label(
+                                                tab.schema.is_none(),
+                                                "Esquema actual / por defecto",
+                                            )
+                                            .clicked()
+                                        {
+                                            tab.schema = None;
+                                            ui.close();
+                                        }
+                                        for schema_name in &schemas {
+                                            let selected = tab.schema.as_deref()
+                                                == Some(schema_name.as_str());
+                                            if ui
+                                                .selectable_label(selected, schema_name)
+                                                .clicked()
+                                            {
+                                                tab.schema = Some(schema_name.clone());
+                                                ui.close();
+                                            }
+                                        }
+                                        if schemas.is_empty() {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(
+                                                        "Sin esquemas cargados para esta base",
+                                                    )
+                                                    .small()
+                                                    .color(palette.muted),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        }
+                                    },
+                                )
+                                .response
+                                .on_hover_text(
+                                    "Elegir conexión, base de datos y esquema activos para esta consulta",
+                                );
                             });
                         });
                         ui.add_space(6.0);
@@ -3527,235 +4580,6 @@ impl FerroApp {
                     self.apply_completion(tab_id, accepted, ctx);
                 }
 
-                // Resultados
-                let tab = &mut self.tabs[idx];
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        Label::new(
-                            RichText::new("Resultados")
-                                .font(FontId::new(11.5, FontFamily::Name("bold".into())))
-                                .color(palette.text),
-                        )
-                        .selectable(false),
-                    );
-                    ui.separator();
-                    let pending_rows = tab.has_pending_rows();
-                    if let Some(result) = &tab.result {
-                        let mut summary = String::new();
-                        if result.error.is_none() {
-                            if !result.columns.is_empty() {
-                                let streaming = pending_rows && !result.truncated;
-                                summary = format!(
-                                    "{} fila{}{}",
-                                    result.rows.len(),
-                                    if result.rows.len() == 1 { "" } else { "s" },
-                                    if streaming { "+" } else { "" }
-                                );
-                                if result.truncated {
-                                    summary.push_str(&format!(
-                                        " · truncado a {MAX_RESULT_ROWS} filas"
-                                    ));
-                                }
-                                if streaming {
-                                    summary.push_str(" · desplázate para cargar más");
-                                } else if result.elapsed_ms > 0 {
-                                    summary.push_str(&format!(
-                                        " · {}",
-                                        format_elapsed(result.elapsed_ms)
-                                    ));
-                                }
-                                if let Some(message) = &result.message {
-                                    summary.push_str(&format!(" · {message}"));
-                                }
-                            } else if !tab.running {
-                                if let Some(affected) = result.affected {
-                                    summary = format!(
-                                        "{} fila{} afectada{}",
-                                        affected,
-                                        if affected == 1 { "" } else { "s" },
-                                        if affected == 1 { "" } else { "s" }
-                                    );
-                                    if result.elapsed_ms > 0 {
-                                        summary.push_str(&format!(
-                                            " · {}",
-                                            format_elapsed(result.elapsed_ms)
-                                        ));
-                                    }
-                                }
-                                if let Some(message) = &result.message {
-                                    if summary.is_empty() {
-                                        summary = message.clone();
-                                    } else {
-                                        summary.push_str(&format!(" · {message}"));
-                                    }
-                                }
-                            }
-                        }
-                        if !summary.is_empty() {
-                            ui.add(
-                                Label::new(RichText::new(summary).small().color(palette.muted))
-                                    .selectable(false),
-                            );
-                        }
-                    }
-                    if tab.running {
-                        ui.spinner();
-                        let elapsed = tab
-                            .started
-                            .map(|s| s.elapsed().as_millis() as u64)
-                            .unwrap_or(0);
-                        ui.add(Label::new(
-                            RichText::new(format!("Ejecutando… {}", format_elapsed(elapsed)))
-                                .small()
-                                .color(palette.muted),
-                        ));
-                        ctx.request_repaint_after(Duration::from_millis(120));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let has_columns =
-                            tab.result.as_ref().is_some_and(|r| !r.columns.is_empty());
-                        if has_columns {
-                            if ui
-                                .add(
-                                    Button::new(RichText::new("CSV").small().color(palette.muted))
-                                        .frame(false),
-                                )
-                                .on_hover_text("Exportar resultados a CSV")
-                                .clicked()
-                            {
-                                actions.export_csv = true;
-                            }
-                            if ui
-                                .add(
-                                    Button::new(RichText::new("JSON").small().color(palette.muted))
-                                        .frame(false),
-                                )
-                                .on_hover_text("Exportar resultados a JSON")
-                                .clicked()
-                            {
-                                actions.export_json = true;
-                            }
-                            ui.separator();
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new("Copiar con cabeceras")
-                                            .small()
-                                            .color(palette.muted),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                actions.copy_results_headers = true;
-                            }
-                            if ui
-                                .add(
-                                    Button::new(RichText::new("Copiar").small().color(palette.muted))
-                                        .frame(false),
-                                )
-                                .on_hover_text("Copiar todos los resultados (Ctrl+Shift+C incluye cabeceras)")
-                                .clicked()
-                            {
-                                actions.copy_results = true;
-                            }
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                let body_height = ui.available_height().max(120.0);
-                let has_pending_rows = tab.has_pending_rows();
-                let mut request_more = false;
-                Frame::new()
-                    .fill(palette.surface)
-                    .stroke(Stroke::new(1.0, palette.border))
-                    .corner_radius(4)
-                    .inner_margin(Margin::same(0))
-                    .show(ui, |ui| {
-                        ui.set_min_size(egui::vec2(
-                            ui.available_width(),
-                            body_height.min(ui.available_height().max(120.0)),
-                        ));
-                        match &mut tab.result {
-                            None => {
-                                ui.centered_and_justified(|ui| {
-                                    ui.label(
-                                        RichText::new(
-                                            "Ejecuta una consulta para ver los resultados",
-                                        )
-                                        .color(palette.muted),
-                                    );
-                                });
-                            }
-                            Some(result) => {
-                                if let Some(err) = &result.error {
-                                    ScrollArea::vertical()
-                                        .id_salt("error_scroll")
-                                        .auto_shrink([false, false])
-                                        .show(ui, |ui| {
-                                            Frame::new()
-                                                .fill(palette.danger.gamma_multiply(0.10))
-                                                .corner_radius(3)
-                                                .inner_margin(Margin::same(10))
-                                                .show(ui, |ui| {
-                                                    ui.add(
-                                                        Label::new(
-                                                            RichText::new("Error de ejecución")
-                                                                .font(bold_font(12.5))
-                                                                .color(palette.danger),
-                                                        )
-                                                        .selectable(false),
-                                                    );
-                                                    ui.add_space(2.0);
-                                                    ui.add(
-                                                        Label::new(
-                                                            RichText::new(err)
-                                                                .font(FontId::new(
-                                                                    12.5,
-                                                                    FontFamily::Monospace,
-                                                                ))
-                                                                .color(palette.danger),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                });
-                                        });
-                                } else if !result.columns.is_empty() {
-                                    let out = grid::show(
-                                        ui,
-                                        &format!("grid_{}", tab.id),
-                                        &result.columns,
-                                        &result.rows,
-                                        &palette,
-                                        &mut result.selected,
-                                        has_pending_rows,
-                                    );
-                                    if let Some(message) = out.toast {
-                                        actions.toast = Some(message);
-                                    }
-                                    if out.needs_more {
-                                        request_more = true;
-                                    }
-                                } else if tab.running {
-                                    ui.centered_and_justified(|ui| {
-                                        ui.spinner();
-                                    });
-                                } else {
-                                    let message = result.message.clone().unwrap_or_else(|| {
-                                        "Consulta ejecutada sin resultados".to_string()
-                                    });
-                                    ui.centered_and_justified(|ui| {
-                                        ui.label(RichText::new(message).color(palette.muted));
-                                    });
-                                }
-                            }
-                        }
-                    });
-                if request_more && tab.rx.is_some() && !tab.result.as_ref().is_some_and(|r| r.truncated) {
-                    tab.want_rows = (tab.want_rows + PREFETCH_STEP).min(MAX_RESULT_ROWS);
-                    ctx.request_repaint();
-                }
                 }
             });
 
@@ -3808,11 +4632,11 @@ impl FerroApp {
             self.refresh_explorer(profile_id, ctx);
         }
         if let Some(profile_id) = actions.new_table_profile {
-            self.open_new_table(profile_id, String::new());
+            self.open_new_table(profile_id, String::new(), None);
         } else if actions.new_table
             && let Some(profile_id) = self.active_profile_id()
         {
-            self.open_new_table(profile_id, String::new());
+            self.open_new_table(profile_id, String::new(), None);
         }
         if let Some(tab_id) = actions.copy_sql_tab {
             self.copy_tab_sql(ctx, tab_id);
@@ -3838,6 +4662,9 @@ impl FerroApp {
         if actions.copy_results_headers {
             self.copy_active_results(ctx, true);
         }
+        if let Some((profile_id, database)) = actions.schemas_request {
+            self.request_schemas(profile_id, database, ctx);
+        }
         if let Some(message) = actions.toast {
             self.toast(ToastKind::Success, message);
         }
@@ -3852,6 +4679,94 @@ impl FerroApp {
         }
     }
 
+    fn ui_definition_tab(&mut self, ui: &mut Ui, ctx: &Context, idx: usize) {
+        let palette = self.palette;
+        let tab_id = self.tabs[idx].id;
+        let Some((kind, name, loading)) = self.tabs[idx].definition.as_ref().map(|definition| {
+            (
+                definition.node.kind,
+                definition.node.name.clone(),
+                definition.loading,
+            )
+        }) else {
+            return;
+        };
+        let mut refresh = false;
+        egui::Panel::top(Id::unique(("definition_tab_toolbar", tab_id)))
+            .resizable(false)
+            .frame(Frame::new().fill(palette.bg).inner_margin(Margin::symmetric(0, 2)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let kind_color = palette.object_color(kind);
+                    Frame::new()
+                        .fill(kind_color.gamma_multiply(if palette.dark { 0.20 } else { 0.14 }))
+                        .corner_radius(3)
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(kind.label().to_uppercase())
+                                        .font(FontId::new(9.5, FontFamily::Monospace))
+                                        .color(kind_color),
+                                )
+                                .selectable(false),
+                            );
+                        });
+                    ui.add(
+                        Label::new(
+                            RichText::new(&name)
+                                .font(bold_font(13.5))
+                                .color(palette.text),
+                        )
+                        .selectable(false),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Button::new((
+                                    icon_atom(Icon::Refresh),
+                                    RichText::new("Refrescar").small(),
+                                ))
+                                .corner_radius(3),
+                            )
+                            .on_hover_text("Recargar la definición (F5)")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            refresh = true;
+                        }
+                        if loading {
+                            ui.spinner();
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                ui.add(
+                    Label::new(
+                        RichText::new("Definición del objeto · sin editor ni ejecución de consultas")
+                            .small()
+                            .color(palette.muted),
+                    )
+                    .selectable(false),
+                );
+            });
+        if refresh {
+            self.reload_definition(tab_id, ctx);
+        }
+        let toast = {
+            let QueryTab { definition, .. } = &mut self.tabs[idx];
+            match definition.as_mut() {
+                Some(definition) => {
+                    definition_ui(ui, &palette, definition, &format!("def_tab_{tab_id}"))
+                }
+                None => None,
+            }
+        };
+        if let Some(message) = toast {
+            self.toast(ToastKind::Success, message);
+        }
+    }
+
     fn ui_table_tab(&mut self, ui: &mut Ui, ctx: &Context, idx: usize) {
         let palette = self.palette;
         let tab_id = self.tabs[idx].id;
@@ -3859,11 +4774,13 @@ impl FerroApp {
         let Some(table) = self.tabs[idx].table.clone() else {
             return;
         };
+        let read_only = table.read_only;
         let mut action: Option<TableUiAction> = None;
         let mut toast: Option<String> = None;
         let mut request_more = false;
 
         let running = self.tabs[idx].running;
+        let show_definition = self.tabs[idx].show_definition;
         let has_pending = !self.tabs[idx].table_edits.is_empty()
             || self.tabs[idx].table_edit.editing.is_some();
         let save_error = self.tabs[idx].save_error.clone();
@@ -3886,7 +4803,12 @@ impl FerroApp {
             .frame(Frame::new().fill(palette.bg).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let kind_color = palette.object_color(ObjectKind::Table);
+                    let badge_kind = if read_only {
+                        ObjectKind::View
+                    } else {
+                        ObjectKind::Table
+                    };
+                    let kind_color = palette.object_color(badge_kind);
                     Frame::new()
                         .fill(kind_color.gamma_multiply(if palette.dark { 0.20 } else { 0.14 }))
                         .corner_radius(3)
@@ -3894,7 +4816,7 @@ impl FerroApp {
                         .show(ui, |ui| {
                             ui.add(
                                 Label::new(
-                                    RichText::new("TABLA")
+                                    RichText::new(if read_only { "VISTA" } else { "TABLA" })
                                         .font(FontId::new(9.5, FontFamily::Monospace))
                                         .color(kind_color),
                                 )
@@ -3963,6 +4885,38 @@ impl FerroApp {
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
+                    if read_only {
+                        if table_toolbar_button(
+                            ui,
+                            !running,
+                            Icon::Refresh,
+                            "Refrescar",
+                            "Recargar los datos de la vista (F5)",
+                        ) {
+                            action = Some(TableUiAction::Refresh);
+                        }
+                        if table_text_button(
+                            ui,
+                            true,
+                            if show_definition {
+                                "Ocultar definición"
+                            } else {
+                                "Mostrar definición"
+                            },
+                            "Mostrar u ocultar la definición SQL de la vista",
+                        ) {
+                            action = Some(TableUiAction::ToggleDefinition);
+                        }
+                        ui.separator();
+                        ui.add(
+                            Label::new(
+                                RichText::new("Vista de solo lectura")
+                                    .small()
+                                    .color(palette.muted),
+                            )
+                            .selectable(false),
+                        );
+                    } else {
                     let save_enabled = !running && has_pending;
                     let save_response = ui
                         .add_enabled(
@@ -4046,6 +5000,20 @@ impl FerroApp {
                     ) {
                         action = Some(TableUiAction::AlterTable);
                     }
+                    ui.separator();
+                    if table_text_button(
+                        ui,
+                        true,
+                        if show_definition {
+                            "Ocultar definición"
+                        } else {
+                            "Mostrar definición"
+                        },
+                        "Mostrar u ocultar la definición SQL de la tabla",
+                    ) {
+                        action = Some(TableUiAction::ToggleDefinition);
+                    }
+                    }
                 });
                 if let Some(error) = &save_error {
                     ui.add_space(2.0);
@@ -4061,6 +5029,34 @@ impl FerroApp {
                 ui.add_space(2.0);
             });
 
+        let definition_toast = if show_definition {
+            let QueryTab { definition, .. } = &mut self.tabs[idx];
+            if let Some(definition) = definition.as_mut() {
+                let mut copy_toast = None;
+                egui::Panel::bottom(Id::unique(("table_definition_panel", tab_id)))
+                    .resizable(true)
+                    .default_size(170.0)
+                    .min_size(44.0)
+                    .max_size(340.0)
+                    .frame(Frame::new().fill(palette.bg).inner_margin(Margin::symmetric(0, 4)))
+                    .show(ui, |ui| {
+                        copy_toast = definition_ui(
+                            ui,
+                            &palette,
+                            definition,
+                            &format!("table_def_{tab_id}"),
+                        );
+                    });
+                copy_toast
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(message) = definition_toast {
+            self.toast(ToastKind::Success, message);
+        }
         let body_height = ui.available_height().max(120.0);
         let has_pending_rows = self.tabs[idx].has_pending_rows();
         let QueryTab {
@@ -4138,7 +5134,7 @@ impl FerroApp {
                                 grid::GridEditContext {
                                     state: table_edit,
                                     edits: table_edits,
-                                    enabled: !running,
+                                    enabled: !running && !read_only,
                                 },
                             );
                             if let Some(message) = out.toast {
@@ -4174,7 +5170,10 @@ impl FerroApp {
             self.toast(ToastKind::Success, message);
         }
         match action {
-            Some(TableUiAction::Refresh) => self.refresh_tab_results(tab_id, ctx),
+            Some(TableUiAction::Refresh) => {
+                self.refresh_tab_results(tab_id, ctx);
+                self.reload_definition(tab_id, ctx);
+            }
             Some(TableUiAction::NewRow) => {
                 let data = self.tabs.iter().find(|tab| tab.id == tab_id).and_then(|tab| {
                     let table = tab.table.clone()?;
@@ -4245,6 +5244,11 @@ impl FerroApp {
                     tab.save_error = None;
                 }
                 self.toast(ToastKind::Info, "Cambios descartados");
+            }
+            Some(TableUiAction::ToggleDefinition) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.show_definition = !tab.show_definition;
+                }
             }
             None => {}
         }
@@ -4374,6 +5378,578 @@ impl FerroApp {
             }
         } else if cancel {
             self.pending_row_delete = None;
+        }
+    }
+
+    fn sync_global_result(&mut self, tab_id: u64) {
+        let entry = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(terminal_entry_from_tab);
+        if let Some(entry) = entry {
+            if let Some(pos) = self
+                .terminal
+                .iter()
+                .position(|existing| existing.tab_id == entry.tab_id)
+            {
+                self.terminal.remove(pos);
+            }
+            self.selected_result = Some(self.terminal.last().map(|entry| entry.tab_id).unwrap_or(tab_id));
+            if self.terminal.len() > 500 {
+                let excess = self.terminal.len() - 500;
+                self.terminal.drain(..excess);
+            }
+        }
+    }
+
+    fn ui_terminal(&mut self, ui: &mut Ui, ctx: &Context) {
+        if !self.show_terminal {
+            return;
+        }
+        let palette = self.palette;
+        let mut close = false;
+        let mut clear = false;
+        let mut jump: Option<u64> = None;
+        let mut select_result: Option<u64> = None;
+        let mut delete_result: Option<u64> = None;
+        let mut copy_result = false;
+        let mut export_csv = false;
+        let mut export_json = false;
+        let mut toast: Option<String> = None;
+        let selected_id = self
+            .selected_result
+            .filter(|id| self.terminal.iter().any(|entry| entry.tab_id == *id))
+            .or_else(|| {
+                self.active_tab
+                    .filter(|id| self.terminal.iter().any(|entry| entry.tab_id == *id))
+            })
+            .or_else(|| self.terminal.last().map(|entry| entry.tab_id));
+        // Si el resultado se cargó después de finalizar el evento, sincronízalo.
+        if let Some(id) = selected_id {
+            let needs_sync = self.terminal.iter().any(|entry| {
+                entry.tab_id == id
+                    && entry.result.is_none()
+                    && entry.error.is_none()
+                    && self.tabs.iter().any(|tab| {
+                        tab.id == id
+                            && tab
+                                .result
+                                .as_ref()
+                                .is_some_and(|result| {
+                                    result.error.is_none() && !result.columns.is_empty()
+                                })
+                    })
+            });
+            if needs_sync {
+                self.sync_global_result(id);
+            }
+        }
+
+        egui::Panel::bottom("global_results")
+            .resizable(true)
+            .default_size(320.0)
+            .min_size(110.0)
+            .max_size(760.0)
+            .frame(Frame::new().fill(palette.bg).inner_margin(Margin::symmetric(10, 4)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new("Resultados globales")
+                                .font(bold_font(11.5))
+                                .color(palette.text),
+                        )
+                        .selectable(false),
+                    );
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!(
+                                "{} resultado{} · cronológico",
+                                self.terminal.len(),
+                                if self.terminal.len() == 1 { "" } else { "s" }
+                            ))
+                            .small()
+                            .color(palette.muted),
+                        )
+                        .selectable(false),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("Ocultar").small().color(palette.muted),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(
+                                "Ocultar los resultados globales (Ctrl+J los vuelve a mostrar)",
+                            )
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                        if !self.terminal.is_empty()
+                            && ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Limpiar").small().color(palette.muted),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Vaciar los resultados globales")
+                                .clicked()
+                        {
+                            clear = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                if self.terminal.is_empty() {
+                    ui.add(
+                        Label::new(
+                            RichText::new(
+                                "Aún no hay resultados globales. Ejecuta una consulta para verla aquí.",
+                            )
+                            .small()
+                            .color(palette.muted),
+                        )
+                        .selectable(false),
+                    );
+                    return;
+                }
+
+                // Pestañas: un resultado por consulta, como en DBeaver.
+                ScrollArea::horizontal()
+                    .id_salt("global_results_tabs")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for entry in &self.terminal {
+                                let selected = selected_id == Some(entry.tab_id);
+                                let fill = if selected {
+                                    palette.surface
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let stroke = if selected {
+                                    Stroke::new(1.0, palette.border)
+                                } else {
+                                    Stroke::NONE
+                                };
+                                let tab_frame = Frame::new()
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .corner_radius(CornerRadius {
+                                        nw: 4,
+                                        ne: 4,
+                                        sw: 0,
+                                        se: 0,
+                                    })
+                                    .inner_margin(Margin::symmetric(9, 4))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let (dot_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(8.0, 8.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(
+                                                dot_rect.center(),
+                                                3.0,
+                                                if entry.ok {
+                                                    palette.success
+                                                } else {
+                                                    palette.danger
+                                                },
+                                            );
+                                            let label = ui
+                                                .add(
+                                                    Label::new(
+                                                        RichText::new(&entry.tab_title).small().color(
+                                                            if selected {
+                                                                palette.text
+                                                            } else {
+                                                                palette.muted
+                                                            },
+                                                        ),
+                                                    )
+                                                    .sense(Sense::click()),
+                                                )
+                                                .on_hover_cursor(
+                                                    egui::CursorIcon::PointingHand,
+                                                );
+                                            if label.clicked() {
+                                                select_result = Some(entry.tab_id);
+                                            }
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(&entry.time)
+                                                        .small()
+                                                        .color(palette.muted),
+                                                )
+                                                .selectable(false),
+                                            );
+                                            if ui
+                                                .add(
+                                                    Button::new(
+                                                        RichText::new("×")
+                                                            .small()
+                                                            .color(palette.muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text("Eliminar este resultado")
+                                                .clicked()
+                                            {
+                                                delete_result = Some(entry.tab_id);
+                                            }
+                                        });
+                                    });
+                                if selected {
+                                    let rect = tab_frame.response.rect;
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(rect.left() + 6.0, rect.bottom() - 1.0),
+                                            egui::pos2(rect.right() - 6.0, rect.bottom() - 1.0),
+                                        ],
+                                        Stroke::new(2.0, palette.accent),
+                                    );
+                                }
+                            }
+                        });
+                    });
+                if let Some(id) = select_result {
+                    self.selected_result = Some(id);
+                    self.active_tab = Some(id);
+                }
+
+                let Some(selected_id) = selected_id.or(select_result) else {
+                    return;
+                };
+                let Some(entry_idx) = self
+                    .terminal
+                    .iter()
+                    .position(|entry| entry.tab_id == selected_id)
+                else {
+                    return;
+                };
+                let exists = self.tabs.iter().any(|tab| tab.id == selected_id);
+                let mut inner_toast = None;
+                {
+                    let TerminalEntry {
+                        time,
+                        tab_id,
+                        tab_title,
+                        database,
+                        sql,
+                        ok,
+                        elapsed_ms,
+                        rows,
+                        messages,
+                        error,
+                        result,
+                        selection,
+                    } = &mut self.terminal[entry_idx];
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new(time.as_str())
+                                    .font(FontId::new(10.5, FontFamily::Monospace))
+                                    .color(palette.muted),
+                            )
+                            .selectable(false),
+                        );
+                        let link = ui
+                            .add_enabled(
+                                exists,
+                                Button::new(RichText::new(tab_title.as_str()).small().color(
+                                    if exists {
+                                        palette.accent
+                                    } else {
+                                        palette.muted
+                                    },
+                                ))
+                                .frame(false)
+                                .corner_radius(2),
+                            )
+                            .on_hover_text(if exists {
+                                "Ir a la consulta"
+                            } else {
+                                "La pestaña ya no existe"
+                            });
+                        if link.clicked() {
+                            jump = Some(*tab_id);
+                        }
+                        if let Some(database) =
+                            database.as_deref().filter(|database| !database.is_empty())
+                        {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(format!("BD: {database}"))
+                                        .small()
+                                        .color(palette.muted),
+                                )
+                                .selectable(false),
+                            );
+                        }
+                        ui.add(
+                            Label::new(
+                                RichText::new(if *ok { "OK" } else { "ERROR" })
+                                    .small()
+                                    .color(if *ok {
+                                        palette.success
+                                    } else {
+                                        palette.danger
+                                    }),
+                            )
+                            .selectable(false),
+                        );
+                        ui.add(
+                            Label::new(
+                                RichText::new(format!(
+                                    "{} · {} fila{}",
+                                    format_elapsed(*elapsed_ms),
+                                    rows,
+                                    if *rows == 1 { "" } else { "s" }
+                                ))
+                                .small()
+                                .color(palette.muted),
+                            )
+                            .selectable(false),
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let has_result = result.is_some();
+                        if ui
+                            .add_enabled(
+                                has_result,
+                                Button::new(RichText::new("Copiar resultado").small())
+                                    .frame(false),
+                            )
+                            .on_hover_text("Copiar la tabla de resultados al portapapeles")
+                            .clicked()
+                        {
+                            copy_result = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                has_result,
+                                Button::new(RichText::new("CSV").small()).frame(false),
+                            )
+                            .on_hover_text("Exportar este resultado a CSV")
+                            .clicked()
+                        {
+                            export_csv = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                has_result,
+                                Button::new(RichText::new("JSON").small()).frame(false),
+                            )
+                            .on_hover_text("Exportar este resultado a JSON")
+                            .clicked()
+                        {
+                            export_json = true;
+                        }
+                        ui.separator();
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("Eliminar resultado")
+                                        .small()
+                                        .color(palette.danger),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Quitar este resultado de la lista global")
+                            .clicked()
+                        {
+                            delete_result = Some(*tab_id);
+                        }
+                    });
+                    if !sql.trim().is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(sql.trim())
+                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                    .color(palette.text),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                    }
+                    let expected_error = error
+                        .as_ref()
+                        .map(|error| format!("Error: {error}"));
+                    let mut error_shown = false;
+                    for line in messages.iter() {
+                        if expected_error.as_deref() == Some(line.as_str()) {
+                            error_shown = true;
+                        }
+                        let color = if line.starts_with("Error:") {
+                            palette.danger
+                        } else if line.starts_with("Aviso:") {
+                            palette.accent
+                        } else {
+                            palette.muted
+                        };
+                        ui.add(
+                            Label::new(
+                                RichText::new(line)
+                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                    .color(color),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                    }
+                    if let Some(error) = error
+                        && !error_shown
+                    {
+                        ui.add(
+                            Label::new(
+                                RichText::new(format!("Error: {error}"))
+                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                    .color(palette.danger),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                    }
+                    if let Some(result) = result {
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(format!(
+                                        "Resultado · {} fila{}",
+                                        result.total_rows,
+                                        if result.total_rows == 1 { "" } else { "s" }
+                                    ))
+                                    .small()
+                                    .color(palette.muted),
+                                )
+                                .selectable(false),
+                            );
+                            if result.truncated {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(format!(
+                                            "· vista previa de {}",
+                                            result.rows.len()
+                                        ))
+                                        .small()
+                                        .color(palette.muted),
+                                    )
+                                    .selectable(false),
+                                );
+                            }
+                        });
+                        ui.add_space(2.0);
+                        let available = ui.available_size();
+                        Frame::new()
+                            .fill(palette.surface)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(4)
+                            .inner_margin(Margin::same(0))
+                            .show(ui, |ui| {
+                                ui.set_min_size(available);
+                                ui.set_max_size(available);
+                                let out = grid::show(
+                                    ui,
+                                    &format!("global_result_grid_{tab_id}"),
+                                    &result.columns,
+                                    &result.rows,
+                                    &palette,
+                                    selection,
+                                    false,
+                                );
+                                if let Some(message) = out.toast {
+                                    inner_toast = Some(message);
+                                }
+                            });
+                    } else if *ok {
+                        ui.add_space(6.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new("La sentencia no devolvió filas")
+                                    .small()
+                                    .color(palette.muted),
+                            )
+                            .selectable(false),
+                        );
+                    }
+                }
+                if let Some(message) = inner_toast {
+                    toast = Some(message);
+                }
+            });
+        if let Some(entry_id) = selected_id
+            && (copy_result || export_csv || export_json)
+            && let Some(entry) = self.terminal.iter().find(|entry| entry.tab_id == entry_id)
+            && let Some(result) = &entry.result
+        {
+            if copy_result {
+                let text = grid::all_text(&result.columns, &result.rows, true);
+                clipboard::copy_text(ctx, text);
+                toast = Some("Resultado copiado al portapapeles".to_string());
+            }
+            if export_csv || export_json {
+                let (contents, filter_name, extensions, default_name) = if export_json {
+                    (
+                        export::to_json(&result.columns, &result.rows),
+                        "JSON",
+                        &["json"][..],
+                        "resultado.json",
+                    )
+                } else {
+                    (
+                        export::to_csv(&result.columns, &result.rows),
+                        "CSV",
+                        &["csv"][..],
+                        "resultado.csv",
+                    )
+                };
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter(filter_name, extensions)
+                    .set_file_name(default_name)
+                    .save_file()
+                {
+                    match std::fs::write(&path, contents) {
+                        Ok(()) => {
+                            toast = Some(format!("Exportado a {}", path.display()));
+                        }
+                        Err(err) => {
+                            self.toast(
+                                ToastKind::Error,
+                                format!("No se pudo exportar: {err}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(result_id) = delete_result {
+            self.terminal.retain(|entry| entry.tab_id != result_id);
+            if self.selected_result == Some(result_id) {
+                self.selected_result = self.terminal.last().map(|entry| entry.tab_id);
+            }
+            self.toast(ToastKind::Info, "Resultado eliminado");
+        } else if clear {
+            self.terminal.clear();
+            self.selected_result = None;
+        }
+        if close {
+            self.show_terminal = false;
+        }
+        if let Some(tab_id) = jump {
+            self.active_tab = Some(tab_id);
+        }
+        if let Some(message) = toast {
+            self.toast(ToastKind::Success, message);
         }
     }
 
@@ -4537,6 +6113,17 @@ impl FerroApp {
                     }
                 });
             ui.add_space(4.0);
+            if dialog.kind == DriverKind::Postgres {
+                ui.checkbox(
+                    &mut dialog.show_all_databases,
+                    RichText::new("Ver todas las bases de datos")
+                        .small()
+                        .color(palette.muted),
+                )
+                .on_hover_text(
+                    "Muestra todas las bases de datos del servidor en el árbol;                      al expandirlas se conectan por separado para explorar sus esquemas.",
+                );
+            }
             ui.checkbox(
                 &mut dialog.save_password,
                 RichText::new("Guardar contraseña (ofuscada en disco)")
@@ -4893,7 +6480,8 @@ impl FerroApp {
             DesignerAction::Close => {}
             DesignerAction::Execute { title, sql } => {
                 let profile_id = designer.profile_id.clone();
-                self.create_tab(profile_id, title, sql, true, ctx);
+                let database = designer.database.clone();
+                self.create_tab_with_database(profile_id, title, sql, true, database, ctx);
             }
         }
     }
@@ -4979,7 +6567,10 @@ impl FerroApp {
                     ("Ctrl+W", "Cerrar la pestaña activa"),
                     ("Ctrl+Tab / Ctrl+Shift+Tab", "Siguiente / anterior pestaña"),
                     ("Ctrl+C", "Copiar selección del editor o celdas del grid"),
-                    ("Ctrl+S", "Guardar cambios pendientes en una tabla"),
+                    ("Ctrl+S", "Guardar la consulta SQL o los cambios pendientes de una tabla"),
+                    ("Ctrl+Shift+S", "Guardar la consulta SQL como…"),
+                    ("Ctrl+O", "Abrir archivo .sql o base SQLite"),
+                    ("Ctrl+J", "Mostrar u ocultar los resultados globales"),
                     ("Ctrl+Shift+C", "Copiar resultados incluyendo cabeceras"),
                     ("Ctrl+X / Ctrl+V", "Cortar / pegar en el editor"),
                     ("Ctrl+A", "Seleccionar todo (editor o grid)"),
@@ -5030,6 +6621,20 @@ impl FerroApp {
             || self.row_editor.is_some()
             || self.pending_row_delete.is_some()
         {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                if self.pending_row_delete.is_some() {
+                    self.pending_row_delete = None;
+                } else if self.row_editor.is_some() {
+                    self.row_editor = None;
+                } else if self.designer.is_some() {
+                    self.designer = None;
+                } else if self.picker {
+                    self.picker = false;
+                    self.picker_filter.clear();
+                } else if self.dialog.is_some() {
+                    self.dialog = None;
+                }
+            }
             return;
         }
         if self.handle_completion_keys(ctx) {
@@ -5047,7 +6652,16 @@ impl FerroApp {
                 egui::Key::R,
             ) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::F5)
         });
+        let open_file = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
+        let save_query_as = ctx.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::S,
+            )
+        });
         let save_table = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+        let toggle_terminal =
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::J));
         let prev_tab = ctx.input_mut(|i| {
             i.consume_key(
                 egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -5066,9 +6680,42 @@ impl FerroApp {
         let new_connection = ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)
         });
+        if open_file {
+            self.open_file_dialog(ctx);
+            return;
+        }
+        if save_query_as {
+            if let Some(tab_id) = self.active_tab {
+                self.save_query_tab(tab_id, ctx, true);
+            }
+            return;
+        }
         if save_table {
             if let Some(tab_id) = self.active_tab {
-                self.save_table_edits(tab_id, ctx);
+                let kind_of_tab = self.tabs.iter().find(|tab| tab.id == tab_id).map(|tab| {
+                    if tab.table.is_some() {
+                        1
+                    } else if tab.definition.is_none() {
+                        2
+                    } else {
+                        0
+                    }
+                });
+                match kind_of_tab {
+                    Some(1) => self.save_table_edits(tab_id, ctx),
+                    Some(2) => self.save_query_tab(tab_id, ctx, false),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if toggle_terminal {
+            self.show_terminal = !self.show_terminal;
+            if self.show_terminal
+                && let Some(tab_id) = self.active_tab
+            {
+                self.sync_global_result(tab_id);
+                self.selected_result = Some(tab_id);
             }
             return;
         }
@@ -5224,13 +6871,28 @@ impl FerroApp {
 impl eframe::App for FerroApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll_events(&ctx);
         self.poll_tab_queries();
+        self.poll_events(&ctx);
+        let dropped: Vec<PathBuf> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        for path in dropped {
+            self.open_file_path(path, &ctx);
+        }
+        if let Some(path) = self.pending_open.take() {
+            self.open_file_path(path, &ctx);
+        }
         self.handle_shortcuts(&ctx);
 
         self.ui_topbar(ui, &ctx);
         self.ui_sidebar(ui, &ctx);
         self.ui_status(ui, &ctx);
+        self.ui_terminal(ui, &ctx);
         self.ui_central(ui, &ctx);
         self.ui_dialog(&ctx);
         self.ui_picker(&ctx);
@@ -5240,6 +6902,111 @@ impl eframe::App for FerroApp {
         self.ui_shortcuts(&ctx);
         self.ui_toasts(&ctx);
     }
+}
+
+fn definition_ui(
+    ui: &mut Ui,
+    palette: &Palette,
+    definition: &DefinitionPane,
+    id_salt: &str,
+) -> Option<String> {
+    let mut toast = None;
+    ui.horizontal(|ui| {
+        let kind = definition.node.kind;
+        let color = palette.object_color(kind);
+        Frame::new()
+            .fill(color.gamma_multiply(if palette.dark { 0.20 } else { 0.14 }))
+            .corner_radius(3)
+            .inner_margin(Margin::symmetric(6, 2))
+            .show(ui, |ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new("DEFINICIÓN")
+                            .font(FontId::new(9.5, FontFamily::Monospace))
+                            .color(color),
+                    )
+                    .selectable(false),
+                );
+            });
+        ui.add(
+            Label::new(
+                RichText::new(format!("{} · {}", kind.label(), definition.node.name))
+                    .font(bold_font(12.5))
+                    .color(palette.text),
+            )
+            .selectable(false),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(text) = &definition.text
+                && ui
+                    .add(Button::new(RichText::new("Copiar").small()).frame(false))
+                    .on_hover_text("Copiar definición al portapapeles")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+            {
+                clipboard::copy_text(ui.ctx(), text.clone());
+                toast = Some("Definición copiada al portapapeles".to_string());
+            }
+            if definition.loading {
+                ui.spinner();
+            }
+        });
+    });
+    ui.add_space(3.0);
+    let available = ui.available_size();
+    Frame::new()
+        .fill(palette.editor_bg)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(4)
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_min_size(available);
+            ui.set_max_size(available);
+            ScrollArea::both()
+                .id_salt(("definition_scroll", id_salt))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if let Some(error) = &definition.error {
+                        ui.add(
+                            Label::new(RichText::new(error).small().color(palette.danger))
+                                .wrap(),
+                        );
+                    } else if let Some(text) = &definition.text {
+                        ui.add(
+                            Label::new(
+                                RichText::new(text)
+                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                    .color(palette.text),
+                            )
+                            .selectable(true),
+                        );
+                    } else if definition.loading {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(24.0);
+                            ui.spinner();
+                            ui.add_space(4.0);
+                            ui.add(
+                                Label::new(
+                                    RichText::new("Cargando definición…")
+                                        .small()
+                                        .color(palette.muted),
+                                )
+                                .selectable(false),
+                            );
+                        });
+                    } else {
+                        ui.add(
+                            Label::new(
+                                RichText::new("Sin definición disponible")
+                                    .small()
+                                    .color(palette.muted),
+                            )
+                            .selectable(false),
+                        );
+                    }
+                });
+        });
+    toast
 }
 
 fn icon_atom(icon: Icon) -> egui::Atom<'static> {
@@ -5519,8 +7286,24 @@ fn draw_tree(
                 actions.push(TreeAction::SelectSession(profile_id.to_string()));
             }
             if name_response.double_clicked() {
-                if driver_kind.is_sql() && tree_node.node.kind == ObjectKind::Table {
+                if driver_kind.is_sql()
+                    && matches!(tree_node.node.kind, ObjectKind::Table | ObjectKind::View)
+                {
                     actions.push(TreeAction::OpenTable {
+                        profile_id: profile_id.to_string(),
+                        node: tree_node.node.clone(),
+                    });
+                } else if driver_kind.is_sql()
+                    && matches!(
+                        tree_node.node.kind,
+                        ObjectKind::Function
+                            | ObjectKind::Trigger
+                            | ObjectKind::Index
+                            | ObjectKind::Sequence
+                            | ObjectKind::Type
+                    )
+                {
+                    actions.push(TreeAction::OpenDefinition {
                         profile_id: profile_id.to_string(),
                         node: tree_node.node.clone(),
                     });
@@ -5529,6 +7312,7 @@ fn draw_tree(
                         profile_id: profile_id.to_string(),
                         title: tree_node.node.name.clone(),
                         sql: preview.clone(),
+                        database: database_from_node_path(driver_kind, &tree_node.node.path),
                     });
                 } else if tree_node.node.expandable {
                     actions.push(TreeAction::ToggleNode {
@@ -5540,10 +7324,45 @@ fn draw_tree(
             name_response.context_menu(|ui| {
                 if matches!(
                     tree_node.node.kind,
+                    ObjectKind::Database | ObjectKind::Schema
+                ) {
+                    let database = if tree_node.node.kind == ObjectKind::Database {
+                        Some(tree_node.node.name.clone())
+                    } else {
+                        database_from_node_path(driver_kind, &tree_node.node.path)
+                    };
+                    let schema = if tree_node.node.kind == ObjectKind::Schema {
+                        schema_from_node_path(driver_kind, &tree_node.node.path)
+                            .or_else(|| Some(tree_node.node.name.clone()))
+                    } else {
+                        None
+                    };
+                    if ui.button("Vincular a la consulta activa").clicked() {
+                        actions.push(TreeAction::BindQueryContext {
+                            profile_id: profile_id.to_string(),
+                            database: database.clone(),
+                            schema: schema.clone(),
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Nueva consulta aquí").clicked() {
+                        actions.push(TreeAction::NewQueryInContext {
+                            profile_id: profile_id.to_string(),
+                            database,
+                            schema,
+                        });
+                        ui.close();
+                    }
+                    ui.separator();
+                }
+                if matches!(
+                    tree_node.node.kind,
                     ObjectKind::Table | ObjectKind::View | ObjectKind::Collection
                 ) && ui.button("Ver datos").clicked()
                 {
-                    if driver_kind.is_sql() && tree_node.node.kind == ObjectKind::Table {
+                    if driver_kind.is_sql()
+                        && matches!(tree_node.node.kind, ObjectKind::Table | ObjectKind::View)
+                    {
                         actions.push(TreeAction::OpenTable {
                             profile_id: profile_id.to_string(),
                             node: tree_node.node.clone(),
@@ -5553,12 +7372,30 @@ fn draw_tree(
                             profile_id: profile_id.to_string(),
                             title: tree_node.node.name.clone(),
                             sql: preview.clone(),
+                            database: database_from_node_path(driver_kind, &tree_node.node.path),
                         });
                     }
                     ui.close();
                 }
                 if driver_kind.is_sql()
-                    && matches!(tree_node.node.kind, ObjectKind::Table | ObjectKind::View)
+                    && matches!(
+                        tree_node.node.kind,
+                        ObjectKind::Function
+                            | ObjectKind::Trigger
+                            | ObjectKind::Index
+                            | ObjectKind::Sequence
+                            | ObjectKind::Type
+                    )
+                    && ui.button("Ver definición").clicked()
+                {
+                    actions.push(TreeAction::OpenDefinition {
+                        profile_id: profile_id.to_string(),
+                        node: tree_node.node.clone(),
+                    });
+                    ui.close();
+                }
+                if driver_kind.is_sql()
+                    && tree_node.node.kind == ObjectKind::Table
                     && ui.button("Modificar tabla…").clicked()
                 {
                     actions.push(TreeAction::AlterTable {
@@ -5577,6 +7414,7 @@ fn draw_tree(
                     actions.push(TreeAction::NewTable {
                         profile_id: profile_id.to_string(),
                         qualifier: qualifier_from_node_path(driver_kind, &tree_node.node.path),
+                        database: database_from_node_path(driver_kind, &tree_node.node.path),
                     });
                     ui.close();
                 }

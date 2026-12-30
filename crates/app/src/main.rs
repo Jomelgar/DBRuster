@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ferro_app::FerroApp;
@@ -36,9 +37,19 @@ fn main() -> eframe::Result {
     };
 
     let handle = runtime.handle().clone();
+    let initial_file = std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .find(|path| path.is_file());
     eframe::run_native(
         "dbruster",
         options,
-        Box::new(move |cc| Ok(Box::new(FerroApp::new(cc, handle)))),
+        Box::new(move |cc| {
+            Ok(Box::new(FerroApp::new_with_file(
+                cc,
+                handle,
+                initial_file,
+            )))
+        }),
     )
 }

@@ -138,6 +138,11 @@ impl Palette {
                 ObjectKind::Column => rgb(0x8d97ad),
                 ObjectKind::Key => rgb(0xf78c6c),
                 ObjectKind::Folder => rgb(0x8d97ad),
+                ObjectKind::Function => rgb(0xc792ea),
+                ObjectKind::Trigger => rgb(0xffcb6b),
+                ObjectKind::Sequence => rgb(0x4ade80),
+                ObjectKind::Index => rgb(0x89ddff),
+                ObjectKind::Type => rgb(0xf78c6c),
             }
         } else {
             match kind {
@@ -149,6 +154,11 @@ impl Palette {
                 ObjectKind::Column => rgb(0x5f6b80),
                 ObjectKind::Key => rgb(0xc2410c),
                 ObjectKind::Folder => rgb(0x5f6b80),
+                ObjectKind::Function => rgb(0x7c3aed),
+                ObjectKind::Trigger => rgb(0xb45309),
+                ObjectKind::Sequence => rgb(0x15803d),
+                ObjectKind::Index => rgb(0x0e7490),
+                ObjectKind::Type => rgb(0xc2410c),
             }
         }
     }

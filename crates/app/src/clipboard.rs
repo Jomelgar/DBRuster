@@ -2,10 +2,13 @@
 
 use eframe::egui;
 
-/// Copia texto al portapapeles del sistema usando el canal de egui
-/// (egui-winit lo escribe en el portapapeles nativo).
+/// Copia texto al portapapeles nativo del sistema operativo (arboard).
+/// Si falla, usa el canal de egui como respaldo.
 pub fn copy_text(ctx: &egui::Context, text: impl Into<String>) {
-    ctx.copy_text(text.into());
+    let text = text.into();
+    if !set_text(text.clone()) {
+        ctx.copy_text(text);
+    }
 }
 
 /// Escribe directo en el portapapeles del sistema (arboard). Se usa cuando

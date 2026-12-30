@@ -16,6 +16,8 @@ pub struct TableTab {
     pub table_name: String,
     pub qualifier: String,
     pub kind: DriverKind,
+    pub database: Option<String>,
+    pub read_only: bool,
     pub select_sql: String,
 }
 
@@ -25,6 +27,8 @@ impl TableTab {
         table_name: String,
         qualifier: String,
         kind: DriverKind,
+        database: Option<String>,
+        read_only: bool,
         select_sql: String,
     ) -> Self {
         Self {
@@ -32,6 +36,8 @@ impl TableTab {
             table_name,
             qualifier,
             kind,
+            database,
+            read_only,
             select_sql,
         }
     }
@@ -42,10 +48,14 @@ impl TableTab {
 
     pub fn display_name(&self) -> String {
         let qualifier = self.qualifier.trim();
-        if qualifier.is_empty() {
+        let base = if qualifier.is_empty() {
             self.table_name.clone()
         } else {
             format!("{qualifier}.{}", self.table_name)
+        };
+        match self.database.as_deref().map(str::trim) {
+            Some(database) if !database.is_empty() => format!("{database}.{base}"),
+            _ => base,
         }
     }
 }
@@ -550,6 +560,8 @@ mod tests {
             "users".to_string(),
             "public".to_string(),
             DriverKind::Postgres,
+            None,
+            false,
             "SELECT * FROM \"public\".\"users\"".to_string(),
         )
     }

@@ -55,7 +55,11 @@ pub fn qualifier_from_table_path(kind: DriverKind, path: &str) -> String {
     let parts: Vec<&str> = path.split('\u{1f}').collect();
     match kind {
         DriverKind::Sqlite => String::new(),
-        DriverKind::Postgres => parts.get(1).copied().unwrap_or("").to_string(),
+        DriverKind::Postgres => match parts.len() {
+            0..=2 => String::new(),
+            3 => parts[1].to_string(),
+            _ => parts[2].to_string(),
+        },
         DriverKind::MySql => parts.get(1).copied().unwrap_or("").to_string(),
         DriverKind::SqlServer => {
             let db = parts.get(1).copied().unwrap_or("");
@@ -74,9 +78,13 @@ pub fn qualifier_from_table_path(kind: DriverKind, path: &str) -> String {
 pub fn qualifier_from_node_path(kind: DriverKind, path: &str) -> String {
     let parts: Vec<&str> = path.split('\u{1f}').collect();
     match kind {
-        DriverKind::Postgres if parts.first() == Some(&"schema") => {
-            parts.get(1).copied().unwrap_or("").to_string()
-        }
+        DriverKind::Postgres => match (parts.first().copied(), parts.len()) {
+            (Some("schema"), 2) => parts[1].to_string(),
+            (Some("schema"), 3) => parts[2].to_string(),
+            (Some("folder"), 3) => parts[1].to_string(),
+            (Some("folder"), 4) => parts[2].to_string(),
+            _ => String::new(),
+        },
         DriverKind::MySql if parts.first() == Some(&"db") => {
             parts.get(1).copied().unwrap_or("").to_string()
         }
@@ -87,6 +95,42 @@ pub fn qualifier_from_node_path(kind: DriverKind, path: &str) -> String {
             }
         }
         _ => String::new(),
+    }
+}
+
+/// Devuelve el esquema que codifica una ruta del árbol (solo PostgreSQL).
+pub fn schema_from_node_path(kind: DriverKind, path: &str) -> Option<String> {
+    if kind != DriverKind::Postgres {
+        return None;
+    }
+    let parts: Vec<&str> = path.split('\u{1f}').collect();
+    match (parts.first().copied()?, parts.len()) {
+        ("schema", 2) => parts.get(1).map(|value| (*value).to_string()),
+        ("schema", 3) => parts.get(2).map(|value| (*value).to_string()),
+        ("folder", 3) => parts.get(1).map(|value| (*value).to_string()),
+        ("folder", 4) => parts.get(2).map(|value| (*value).to_string()),
+        _ => None,
+    }
+}
+
+/// Devuelve la base de datos que codifica una ruta del árbol (solo PostgreSQL).
+pub fn database_from_node_path(kind: DriverKind, path: &str) -> Option<String> {
+    if kind != DriverKind::Postgres {
+        return None;
+    }
+    let parts: Vec<&str> = path.split('\u{1f}').collect();
+    let head = *parts.first()?;
+    let has_db = match head {
+        "database" => parts.len() >= 2,
+        "schema" => parts.len() >= 3,
+        "folder" | "table" | "sequence" | "type" => parts.len() >= 4,
+        "column" | "function" | "trigger" | "index" => parts.len() >= 5,
+        _ => false,
+    };
+    if has_db {
+        parts.get(1).map(|value| (*value).to_string())
+    } else {
+        None
     }
 }
 
@@ -177,6 +221,7 @@ pub enum DesignerAction {
 pub struct TableDesigner {
     pub profile_id: String,
     pub kind: DriverKind,
+    pub database: Option<String>,
     pub mode: DesignerMode,
     pub qualifier: String,
     pub table_name: String,
@@ -191,6 +236,7 @@ impl TableDesigner {
         Self {
             profile_id,
             kind,
+            database: None,
             mode: DesignerMode::Create,
             qualifier,
             table_name: String::new(),
@@ -218,6 +264,7 @@ impl TableDesigner {
         Self {
             profile_id,
             kind,
+            database: None,
             mode: DesignerMode::Alter,
             qualifier,
             table_name,

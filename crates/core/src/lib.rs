@@ -142,6 +142,9 @@ pub struct ConnectionConfig {
     /// Base de datos para motores cliente-servidor; ruta del archivo para SQLite.
     #[serde(default)]
     pub database: String,
+    /// PostgreSQL: mostrar todas las bases de datos del servidor en el árbol.
+    #[serde(default)]
+    pub show_all_databases: bool,
 }
 
 impl ConnectionConfig {
@@ -159,6 +162,7 @@ impl ConnectionConfig {
             user: kind.default_user().to_string(),
             password: String::new(),
             database: String::new(),
+            show_all_databases: false,
         }
     }
 }
@@ -251,6 +255,11 @@ pub enum ObjectKind {
     Column,
     Key,
     Folder,
+    Function,
+    Trigger,
+    Sequence,
+    Index,
+    Type,
 }
 
 impl ObjectKind {
@@ -265,6 +274,11 @@ impl ObjectKind {
             ObjectKind::Column => "·",
             ObjectKind::Key => "K",
             ObjectKind::Folder => "▸",
+            ObjectKind::Function => "ƒ",
+            ObjectKind::Trigger => "⚡",
+            ObjectKind::Sequence => "#",
+            ObjectKind::Index => "I",
+            ObjectKind::Type => "τ",
         }
     }
 
@@ -278,6 +292,11 @@ impl ObjectKind {
             ObjectKind::Column => "Columna",
             ObjectKind::Key => "Clave",
             ObjectKind::Folder => "Carpeta",
+            ObjectKind::Function => "Función",
+            ObjectKind::Trigger => "Trigger",
+            ObjectKind::Sequence => "Secuencia",
+            ObjectKind::Index => "Índice",
+            ObjectKind::Type => "Tipo",
         }
     }
 }
@@ -331,6 +350,43 @@ pub trait Connection: Send + Sync {
         sql: &str,
         tx: mpsc::Sender<Result<QueryEvent, DbError>>,
     ) -> Result<QuerySummary, DbError>;
+    /// Ejecuta una consulta en otra base de datos del mismo servidor si el motor lo permite.
+    async fn query_in(
+        &self,
+        database: Option<&str>,
+        sql: &str,
+        tx: mpsc::Sender<Result<QueryEvent, DbError>>,
+    ) -> Result<QuerySummary, DbError> {
+        let _ = database;
+        self.query(sql, tx).await
+    }
+    /// Ejecuta una consulta en otra base de datos y con un esquema activo.
+    async fn query_in_schema(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        sql: &str,
+        tx: mpsc::Sender<Result<QueryEvent, DbError>>,
+    ) -> Result<QuerySummary, DbError> {
+        let _ = schema;
+        self.query_in(database, sql, tx).await
+    }
+    /// Lista las bases de datos disponibles para enlazar una consulta a otra base.
+    async fn databases(&self) -> Result<Vec<String>, DbError> {
+        Ok(Vec::new())
+    }
+    /// Lista los esquemas de una base de datos (o de la base actual si es None).
+    async fn schemas(&self, database: Option<&str>) -> Result<Vec<String>, DbError> {
+        let _ = database;
+        Ok(Vec::new())
+    }
+    /// Devuelve la definición DDL del objeto (tabla, vista, función, trigger…).
+    async fn definition(&self, node: &ObjectNode) -> Result<String, DbError> {
+        let _ = node;
+        Err(DbError::new(
+            "La definición no está disponible para este motor",
+        ))
+    }
     fn cancel_handle(&self) -> Option<std::sync::Arc<dyn CancelHandle>> {
         None
     }
