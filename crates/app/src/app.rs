@@ -5446,11 +5446,14 @@ impl FerroApp {
             }
         }
 
+        let screen_height = ui.ctx().content_rect().height();
+        let default_height = (screen_height * 0.36).clamp(220.0, 380.0);
+        let max_height = (screen_height * 0.62).clamp(280.0, 760.0);
         egui::Panel::bottom("global_results")
             .resizable(true)
-            .default_size(320.0)
-            .min_size(110.0)
-            .max_size(760.0)
+            .default_size(default_height)
+            .min_size(200.0)
+            .max_size(max_height)
             .frame(Frame::new().fill(palette.bg).inner_margin(Margin::symmetric(10, 4)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -5619,11 +5622,6 @@ impl FerroApp {
                             }
                         });
                     });
-                if let Some(id) = select_result {
-                    self.selected_result = Some(id);
-                    self.active_tab = Some(id);
-                }
-
                 let Some(selected_id) = selected_id.or(select_result) else {
                     return;
                 };
@@ -5770,54 +5768,66 @@ impl FerroApp {
                             delete_result = Some(*tab_id);
                         }
                     });
-                    if !sql.trim().is_empty() {
-                        ui.add(
-                            Label::new(
-                                RichText::new(sql.trim())
-                                    .font(FontId::new(11.5, FontFamily::Monospace))
-                                    .color(palette.text),
-                            )
-                            .selectable(true)
-                            .wrap(),
-                        );
-                    }
-                    let expected_error = error
-                        .as_ref()
-                        .map(|error| format!("Error: {error}"));
-                    let mut error_shown = false;
-                    for line in messages.iter() {
-                        if expected_error.as_deref() == Some(line.as_str()) {
-                            error_shown = true;
-                        }
-                        let color = if line.starts_with("Error:") {
-                            palette.danger
-                        } else if line.starts_with("Aviso:") {
-                            palette.accent
-                        } else {
-                            palette.muted
-                        };
-                        ui.add(
-                            Label::new(
-                                RichText::new(line)
-                                    .font(FontId::new(11.5, FontFamily::Monospace))
-                                    .color(color),
-                            )
-                            .selectable(true)
-                            .wrap(),
-                        );
-                    }
-                    if let Some(error) = error
-                        && !error_shown
-                    {
-                        ui.add(
-                            Label::new(
-                                RichText::new(format!("Error: {error}"))
-                                    .font(FontId::new(11.5, FontFamily::Monospace))
-                                    .color(palette.danger),
-                            )
-                            .selectable(true)
-                            .wrap(),
-                        );
+                    let has_details = !sql.trim().is_empty()
+                        || !messages.is_empty()
+                        || error.is_some();
+                    if has_details {
+                        let details_height = (ui.available_height() - 105.0).clamp(24.0, 110.0);
+                        ScrollArea::vertical()
+                            .id_salt(("global_result_details", *tab_id))
+                            .max_height(details_height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                if !sql.trim().is_empty() {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(sql.trim())
+                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                .color(palette.text),
+                                        )
+                                        .selectable(true)
+                                        .wrap(),
+                                    );
+                                }
+                                let expected_error = error
+                                    .as_ref()
+                                    .map(|error| format!("Error: {error}"));
+                                let mut error_shown = false;
+                                for line in messages.iter() {
+                                    if expected_error.as_deref() == Some(line.as_str()) {
+                                        error_shown = true;
+                                    }
+                                    let color = if line.starts_with("Error:") {
+                                        palette.danger
+                                    } else if line.starts_with("Aviso:") {
+                                        palette.accent
+                                    } else {
+                                        palette.muted
+                                    };
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(line)
+                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                .color(color),
+                                        )
+                                        .selectable(true)
+                                        .wrap(),
+                                    );
+                                }
+                                if let Some(error) = error
+                                    && !error_shown
+                                {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(format!("Error: {error}"))
+                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                .color(palette.danger),
+                                        )
+                                        .selectable(true)
+                                        .wrap(),
+                                    );
+                                }
+                            });
                     }
                     if let Some(result) = result {
                         ui.add_space(3.0);
@@ -5849,15 +5859,16 @@ impl FerroApp {
                             }
                         });
                         ui.add_space(2.0);
-                        let available = ui.available_size();
+                        let width = ui.available_width();
+                        let grid_height = (ui.available_height() - 2.0).max(70.0);
                         Frame::new()
                             .fill(palette.surface)
                             .stroke(Stroke::new(1.0, palette.border))
                             .corner_radius(4)
                             .inner_margin(Margin::same(0))
                             .show(ui, |ui| {
-                                ui.set_min_size(available);
-                                ui.set_max_size(available);
+                                ui.set_min_size(egui::vec2(width, grid_height));
+                                ui.set_max_size(egui::vec2(width, grid_height));
                                 let out = grid::show(
                                     ui,
                                     &format!("global_result_grid_{tab_id}"),
@@ -5887,6 +5898,10 @@ impl FerroApp {
                     toast = Some(message);
                 }
             });
+        if let Some(id) = select_result {
+            self.selected_result = Some(id);
+            self.active_tab = Some(id);
+        }
         if let Some(entry_id) = selected_id
             && (copy_result || export_csv || export_json)
             && let Some(entry) = self.terminal.iter().find(|entry| entry.tab_id == entry_id)
@@ -5973,6 +5988,7 @@ impl FerroApp {
 
         let mut action = DialogAction::None;
         let mut close = false;
+        let dialog_width = (screen.width() - 32.0).clamp(320.0, 520.0);
         Window::new(if dialog.editing_id.is_some() {
             "Editar conexión"
         } else {
@@ -5982,8 +5998,8 @@ impl FerroApp {
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .min_width(520.0)
-        .max_width(520.0)
+        .min_width(dialog_width)
+        .max_width(dialog_width)
         .show(ctx, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -6293,13 +6309,14 @@ impl FerroApp {
             });
         let mut chosen: Option<DriverKind> = None;
         let mut closed = false;
+        let picker_width = (screen.width() - 32.0).clamp(320.0, 560.0);
         Window::new("Nueva conexión")
             .id(Id::unique("connection_picker"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .min_width(560.0)
-            .max_width(560.0)
+            .min_width(picker_width)
+            .max_width(picker_width)
             .show(ctx, |ui| {
                 ui.add(
                     Label::new(
@@ -6500,11 +6517,14 @@ impl FerroApp {
             ctx.request_repaint_after(Duration::from_millis(400));
         }
         let toasts = &self.toasts;
+        let screen = ctx.content_rect();
+        let toast_width = (screen.width() * 0.45).clamp(280.0, 560.0);
         egui::Area::new(Id::unique("toasts"))
-            .anchor(Align2::RIGHT_BOTTOM, [-16.0, -40.0])
+            .anchor(Align2::RIGHT_BOTTOM, [-16.0, -44.0])
             .order(Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
+                ui.set_max_width(toast_width);
                 ui.vertical(|ui| {
                     for toast in toasts.iter().rev() {
                         let color = match toast.kind {
@@ -6518,9 +6538,11 @@ impl FerroApp {
                             .corner_radius(4)
                             .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
+                                ui.set_max_width(toast_width - 24.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
                                     let (dot_rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(10.0, 12.0),
+                                        egui::vec2(10.0, 14.0),
                                         Sense::hover(),
                                     );
                                     ui.painter().circle_filled(dot_rect.center(), 3.0, color);
@@ -6541,13 +6563,22 @@ impl FerroApp {
         }
         let palette = self.palette;
         let mut open = true;
+        let shortcut_width = (ctx.content_rect().width() - 32.0).clamp(320.0, 560.0);
+        let shortcut_height = (ctx.content_rect().height() - 120.0).max(220.0);
         Window::new("Atajos de teclado")
             .id(Id::unique("shortcuts_window"))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width(shortcut_width)
+            .max_width(shortcut_width)
             .show(ctx, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("shortcuts_scroll")
+                    .max_height(shortcut_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                 ui.add(
                     Label::new(
                         RichText::new("Productividad con el teclado")
@@ -6601,6 +6632,7 @@ impl FerroApp {
                             );
                             ui.end_row();
                         }
+                    });
                     });
             });
         if !open {

@@ -434,12 +434,15 @@ impl RowEditor {
                 "Guardar cambios",
             ),
         };
+        let window_width = (ctx.content_rect().width() - 40.0).clamp(320.0, 620.0);
+        let label_width = (window_width * 0.34).clamp(110.0, 190.0);
+        let field_width = (window_width - label_width - 110.0).max(120.0);
         Window::new(title)
             .id(Id::unique(("row_editor", self.tab_id)))
             .collapsible(false)
             .resizable(true)
-            .default_width(620.0)
-            .min_width(520.0)
+            .default_width(window_width)
+            .min_width(window_width.min(520.0))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.add_space(2.0);
@@ -463,7 +466,7 @@ impl RowEditor {
                             };
                             ui.horizontal(|ui| {
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(190.0, 20.0),
+                                    egui::vec2(label_width, 20.0),
                                     Layout::left_to_right(Align::Center),
                                     |ui| {
                                         ui.add(
@@ -481,7 +484,7 @@ impl RowEditor {
                                 let response = ui.add_enabled(
                                     !field.is_null,
                                     TextEdit::singleline(&mut field.text)
-                                        .desired_width(280.0)
+                                        .desired_width(field_width)
                                         .hint_text(&column.type_name),
                                 );
                                 response.on_hover_text(format!(
