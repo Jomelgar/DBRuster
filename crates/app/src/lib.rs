@@ -8,6 +8,7 @@ pub mod grid;
 pub mod highlight;
 pub mod icons;
 pub mod logos;
+pub mod table;
 pub mod theme;
 
 pub use app::FerroApp;

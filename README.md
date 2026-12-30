@@ -98,8 +98,10 @@ cargo run
 
 ### Paquetes y releases
 
-El pipeline `.github/workflows/release.yml` se ejecuta al publicar un tag `v*`
-(o manualmente con **workflow_dispatch**) y adjunta a la release:
+El pipeline `.github/workflows/release.yml` publica una release automáticamente
+cada vez que CI pasa completo en `main`/`master` (tag `v<versión>-build.<run>`).
+También se ejecuta al publicar un tag `v*` o manualmente con **workflow_dispatch**,
+y adjunta a la release:
 
 | Plataforma | Artefactos |
 |---|---|

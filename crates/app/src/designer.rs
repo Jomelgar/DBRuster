@@ -106,7 +106,7 @@ pub struct ColumnRow {
 }
 
 impl ColumnRow {
-    fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             name: String::new(),
             data_type: "VARCHAR(255)".to_string(),
@@ -535,6 +535,11 @@ impl TableDesigner {
                 }
             }
         }
+    }
+
+    /// Añade una fila vacía para crear una columna nueva sobre una tabla existente.
+    pub fn add_empty_column(&mut self) {
+        self.rows.push(ColumnRow::empty());
     }
 
     pub fn show(&mut self, ctx: &egui::Context, palette: &Palette) -> DesignerAction {

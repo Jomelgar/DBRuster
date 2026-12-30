@@ -28,6 +28,7 @@ use crate::editor;
 use crate::grid::{self, GridSelection};
 use crate::icons::{self, Icon};
 use crate::logos;
+use crate::table::{self, RowEditor, RowEditorAction, TableTab};
 use crate::theme::{self, Palette, bold_font};
 
 const MAX_RESULT_ROWS: usize = 50_000;
@@ -244,6 +245,7 @@ struct QueryTab {
     diagnostics: Vec<Diagnostic>,
     lint_sql: String,
     want_rows: usize,
+    table: Option<TableTab>,
 }
 
 impl QueryTab {
@@ -252,6 +254,21 @@ impl QueryTab {
             .as_ref()
             .is_some_and(|rx| !rx.is_empty() || !rx.is_closed())
     }
+}
+
+struct PendingRowDelete {
+    tab_id: u64,
+    table_label: String,
+    sql: String,
+}
+
+enum TableUiAction {
+    Refresh,
+    NewRow,
+    EditRow(usize),
+    DeleteRow(usize),
+    NewColumn,
+    AlterTable,
 }
 
 enum AppEvent {
@@ -276,6 +293,7 @@ enum AppEvent {
         profile_id: String,
         qualifier: String,
         table_name: String,
+        add_column: bool,
         result: Result<Vec<ObjectNode>, String>,
     },
 }
@@ -482,6 +500,10 @@ enum TreeAction {
         title: String,
         sql: String,
     },
+    OpenTable {
+        profile_id: String,
+        node: ObjectNode,
+    },
 }
 
 #[derive(Default)]
@@ -530,6 +552,8 @@ pub struct FerroApp {
     dialog: Option<ConnectionDialog>,
     picker: bool,
     designer: Option<TableDesigner>,
+    row_editor: Option<RowEditor>,
+    pending_row_delete: Option<PendingRowDelete>,
     toasts: Vec<Toast>,
     confirm_delete: Option<String>,
     tree_filter: String,
@@ -561,6 +585,8 @@ impl FerroApp {
             dialog: None,
             picker: false,
             designer: None,
+            row_editor: None,
+            pending_row_delete: None,
             toasts: Vec::new(),
             confirm_delete: None,
             tree_filter: String::new(),
@@ -724,6 +750,21 @@ impl FerroApp {
                 if refresh_explorer {
                     self.refresh_explorer(profile_id, ctx);
                 }
+                // Tras una escritura (INSERT/UPDATE/DELETE) en una pestaña de tabla,
+                // vuelve a cargar los datos de la tabla.
+                let table_refresh = if ok {
+                    self.tabs.iter().find(|tab| tab.id == tab_id).and_then(|tab| {
+                        let table = tab.table.as_ref()?;
+                        (tab.last_executed.trim() != table.select_sql.trim())
+                            .then(|| table.select_sql.clone())
+                    })
+                } else {
+                    None
+                };
+                if let Some(select_sql) = table_refresh {
+                    self.toast(ToastKind::Success, "Cambios aplicados en la tabla");
+                    self.run_tab_sql(tab_id, select_sql, ctx);
+                }
             }
             AppEvent::DialogTest { result } => {
                 if let Some(dialog) = self.dialog.as_mut() {
@@ -736,6 +777,7 @@ impl FerroApp {
                 profile_id,
                 qualifier,
                 table_name,
+                add_column,
                 result,
             } => {
                 let kind = self
@@ -764,13 +806,17 @@ impl FerroApp {
                                 (c.name, data_type, not_null, pk)
                             })
                             .collect();
-                        self.designer = Some(TableDesigner::alter(
+                        let mut designer = TableDesigner::alter(
                             profile_id,
                             kind,
                             qualifier,
                             table_name,
                             pairs,
-                        ));
+                        );
+                        if add_column {
+                            designer.add_empty_column();
+                        }
+                        self.designer = Some(designer);
                     }
                     Err(message) => {
                         self.toast(ToastKind::Error, message);
@@ -923,6 +969,36 @@ impl FerroApp {
 
     /// Carga las columnas de una tabla y abre el diseñador en modo alterar.
     fn open_alter_table(&mut self, profile_id: String, table: ObjectNode, ctx: &Context) {
+        self.open_alter_table_columns(profile_id, table, false, ctx);
+    }
+
+    /// Abre el diseñador para una pestaña de tabla, opcionalmente con una columna vacía.
+    fn open_alter_table_for(
+        &mut self,
+        profile_id: String,
+        table_name: String,
+        path: String,
+        add_column: bool,
+        ctx: &Context,
+    ) {
+        let table = ObjectNode {
+            path,
+            name: table_name,
+            kind: ObjectKind::Table,
+            expandable: true,
+            detail: None,
+            preview: None,
+        };
+        self.open_alter_table_columns(profile_id, table, add_column, ctx);
+    }
+
+    fn open_alter_table_columns(
+        &mut self,
+        profile_id: String,
+        table: ObjectNode,
+        add_column: bool,
+        ctx: &Context,
+    ) {
         let Some(conn) = self
             .sessions
             .get(&profile_id)
@@ -949,6 +1025,7 @@ impl FerroApp {
                 profile_id,
                 qualifier,
                 table_name,
+                add_column,
                 result,
             });
             ctx2.request_repaint();
@@ -1048,6 +1125,7 @@ impl FerroApp {
             diagnostics: Vec::new(),
             lint_sql: String::new(),
             want_rows: INITIAL_PREFETCH,
+            table: None,
         });
         self.active_tab = Some(tab_id);
         if run {
@@ -1360,7 +1438,9 @@ impl FerroApp {
             self.toast(ToastKind::Info, "La consulta todavía está en curso");
             return;
         }
-        let sql = if !tab.last_executed.trim().is_empty() {
+        let sql = if let Some(table) = &tab.table {
+            table.select_sql.clone()
+        } else if !tab.last_executed.trim().is_empty() {
             tab.last_executed.clone()
         } else {
             tab.sql.clone()
@@ -1500,6 +1580,74 @@ impl FerroApp {
     }
 
     /// Selecciona todo el texto del editor.
+    fn open_table_tab(&mut self, profile_id: String, node: ObjectNode, ctx: &Context) {
+        let Some(profile) = self.store.profile(&profile_id).cloned() else {
+            self.toast(ToastKind::Error, "El perfil ya no existe");
+            return;
+        };
+        if !profile.kind.is_sql() || node.kind != ObjectKind::Table {
+            if let Some(preview) = &node.preview {
+                self.create_tab(profile_id, node.name, preview.clone(), true, ctx);
+            }
+            return;
+        }
+        let connected = self
+            .sessions
+            .get(&profile_id)
+            .is_some_and(|session| session.conn.is_some());
+        if !connected {
+            self.toast(
+                ToastKind::Error,
+                "Conéctate a la conexión para abrir la tabla",
+            );
+            return;
+        }
+        let qualifier = qualifier_from_table_path(profile.kind, &node.path);
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            tab.profile_id == profile_id
+                && tab
+                    .table
+                    .as_ref()
+                    .is_some_and(|table| table.path == node.path)
+        }) {
+            self.active_tab = Some(tab.id);
+            return;
+        }
+        let table_ref = table::qualified_table_ref(profile.kind, &qualifier, &node.name);
+        let select_sql = node
+            .preview
+            .clone()
+            .unwrap_or_else(|| format!("SELECT * FROM {table_ref}"));
+        let table = TableTab::new(
+            node.path,
+            node.name.clone(),
+            qualifier,
+            profile.kind,
+            select_sql.clone(),
+        );
+        let tab_id = self.next_tab;
+        self.next_tab += 1;
+        self.tabs.push(QueryTab {
+            id: tab_id,
+            profile_id,
+            title: node.name,
+            sql: select_sql,
+            running: false,
+            rx: None,
+            result: None,
+            started: None,
+            last_executed: String::new(),
+            completion: None,
+            last_sql: String::new(),
+            diagnostics: Vec::new(),
+            lint_sql: String::new(),
+            want_rows: INITIAL_PREFETCH,
+            table: Some(table),
+        });
+        self.active_tab = Some(tab_id);
+        self.execute_tab(tab_id, false, ctx);
+    }
+
     fn editor_select_all(&mut self, ctx: &Context, tab_id: u64) {
         let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
@@ -1577,6 +1725,7 @@ impl FerroApp {
             diagnostics: Vec::new(),
             lint_sql: String::new(),
             want_rows: INITIAL_PREFETCH,
+            table: None,
         });
         self.active_tab = Some(new_id);
     }
@@ -2460,6 +2609,7 @@ impl FerroApp {
                                                         .corner_radius(3),
                                                     )
                                                     .on_hover_text("Crear tabla (diseñador)")
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                     .clicked()
                                             {
                                                 actions.push(TreeAction::NewTable {
@@ -2478,6 +2628,7 @@ impl FerroApp {
                                                 .on_hover_text(
                                                     "Refrescar explorador (Ctrl+Shift+R / Ctrl+F5)",
                                                 )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 .clicked()
                                             {
                                                 actions.push(TreeAction::RefreshTree(
@@ -2610,6 +2761,9 @@ impl FerroApp {
                     sql,
                 } => {
                     self.create_tab(profile_id, title, sql, true, ctx);
+                }
+                TreeAction::OpenTable { profile_id, node } => {
+                    self.open_table_tab(profile_id, node, ctx);
                 }
             }
         }
@@ -2903,6 +3057,9 @@ impl FerroApp {
                     .map(|s| schema_from_tree(&s.tree))
                     .unwrap_or_default();
 
+                if self.tabs[idx].table.is_some() {
+                    self.ui_table_tab(ui, ctx, idx);
+                } else {
                 // Editor
                 let mut diag_jump: Option<(usize, usize)> = None;
                 let editor_out = egui::Panel::top("editor_area")
@@ -3399,6 +3556,7 @@ impl FerroApp {
                     tab.want_rows = (tab.want_rows + PREFETCH_STEP).min(MAX_RESULT_ROWS);
                     ctx.request_repaint();
                 }
+                }
             });
 
         // Aplicar acciones de la zona central
@@ -3491,6 +3649,446 @@ impl FerroApp {
         }
         if actions.export_json {
             self.export_active(true);
+        }
+    }
+
+    fn ui_table_tab(&mut self, ui: &mut Ui, ctx: &Context, idx: usize) {
+        let palette = self.palette;
+        let tab_id = self.tabs[idx].id;
+        let profile_id = self.tabs[idx].profile_id.clone();
+        let Some(table) = self.tabs[idx].table.clone() else {
+            return;
+        };
+        let mut action: Option<TableUiAction> = None;
+        let mut toast: Option<String> = None;
+        let mut request_more = false;
+
+        let running = self.tabs[idx].running;
+        let selected_row = self.tabs[idx].result.as_ref().and_then(|result| {
+            if result.error.is_some() || result.columns.is_empty() {
+                return None;
+            }
+            let (row, _, _, _) = result.selected.bounds()?;
+            (row < result.rows.len()).then_some(row)
+        });
+        let has_columns = self
+            .tabs
+            .get(idx)
+            .and_then(|tab| tab.result.as_ref())
+            .is_some_and(|result| result.error.is_none() && !result.columns.is_empty());
+
+        egui::Panel::top(Id::unique(("table_tab_toolbar", tab_id)))
+            .resizable(false)
+            .frame(Frame::new().fill(palette.bg).inner_margin(Margin::same(0)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let kind_color = palette.object_color(ObjectKind::Table);
+                    Frame::new()
+                        .fill(kind_color.gamma_multiply(if palette.dark { 0.20 } else { 0.14 }))
+                        .corner_radius(3)
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new("TABLA")
+                                        .font(FontId::new(9.5, FontFamily::Monospace))
+                                        .color(kind_color),
+                                )
+                                .selectable(false),
+                            );
+                        });
+                    ui.add(
+                        Label::new(
+                            RichText::new(table.display_name())
+                                .font(bold_font(13.5))
+                                .color(palette.text),
+                        )
+                        .selectable(false),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if running {
+                            ui.spinner();
+                            ui.add(
+                                Label::new(
+                                    RichText::new("Cargando…")
+                                        .small()
+                                        .color(palette.muted),
+                                )
+                                .selectable(false),
+                            );
+                        } else if let Some(result) = self.tabs[idx].result.as_ref()
+                            && result.error.is_none()
+                            && !result.columns.is_empty()
+                        {
+                            let mut summary = format!(
+                                "{} fila{}",
+                                result.rows.len(),
+                                if result.rows.len() == 1 { "" } else { "s" }
+                            );
+                            if result.truncated {
+                                summary.push_str(&format!(
+                                    " · truncado a {MAX_RESULT_ROWS} filas"
+                                ));
+                            }
+                            ui.add(
+                                Label::new(RichText::new(summary).small().color(palette.muted))
+                                    .selectable(false),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if table_toolbar_button(
+                        ui,
+                        !running,
+                        Icon::Refresh,
+                        "Refrescar",
+                        "Recargar los datos de la tabla (F5)",
+                    ) {
+                        action = Some(TableUiAction::Refresh);
+                    }
+                    ui.separator();
+                    if table_text_button(
+                        ui,
+                        !running && has_columns,
+                        "＋ Nueva fila",
+                        "Crear una fila nueva en esta tabla",
+                    ) {
+                        action = Some(TableUiAction::NewRow);
+                    }
+                    if table_text_button(
+                        ui,
+                        !running && selected_row.is_some(),
+                        "Editar fila",
+                        "Editar la fila seleccionada en el grid",
+                    ) && let Some(row) = selected_row
+                    {
+                        action = Some(TableUiAction::EditRow(row));
+                    }
+                    if table_text_button(
+                        ui,
+                        !running && selected_row.is_some(),
+                        "Eliminar fila",
+                        "Eliminar la fila seleccionada en el grid",
+                    ) && let Some(row) = selected_row
+                    {
+                        action = Some(TableUiAction::DeleteRow(row));
+                    }
+                    ui.separator();
+                    if table_text_button(
+                        ui,
+                        !running,
+                        "＋ Nueva columna",
+                        "Añadir una columna a la tabla",
+                    ) {
+                        action = Some(TableUiAction::NewColumn);
+                    }
+                    if table_text_button(
+                        ui,
+                        !running,
+                        "Editar tabla",
+                        "Cambiar columnas y tipos de la tabla",
+                    ) {
+                        action = Some(TableUiAction::AlterTable);
+                    }
+                });
+                ui.add_space(2.0);
+            });
+
+        let body_height = ui.available_height().max(120.0);
+        let has_pending_rows = self.tabs[idx].has_pending_rows();
+        let tab = &mut self.tabs[idx];
+        Frame::new()
+            .fill(palette.surface)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(4)
+            .inner_margin(Margin::same(0))
+            .show(ui, |ui| {
+                ui.set_min_size(egui::vec2(ui.available_width(), body_height));
+                match &mut tab.result {
+                    None => {
+                        if tab.running {
+                            ui.centered_and_justified(|ui| {
+                                ui.spinner();
+                            });
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new("Cargando datos de la tabla…")
+                                        .color(palette.muted),
+                                );
+                            });
+                        }
+                    }
+                    Some(result) => {
+                        if let Some(error) = &result.error {
+                            ScrollArea::vertical()
+                                .id_salt(("table_error_scroll", tab_id))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    Frame::new()
+                                        .fill(palette.danger.gamma_multiply(0.10))
+                                        .corner_radius(3)
+                                        .inner_margin(Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new("Error al acceder a la tabla")
+                                                        .font(bold_font(12.5))
+                                                        .color(palette.danger),
+                                                )
+                                                .selectable(false),
+                                            );
+                                            ui.add_space(2.0);
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(error)
+                                                        .font(FontId::new(
+                                                            12.5,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(palette.danger),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                });
+                        } else if !result.columns.is_empty() {
+                            let out = grid::show(
+                                ui,
+                                &format!("table_grid_{}", tab.id),
+                                &result.columns,
+                                &result.rows,
+                                &palette,
+                                &mut result.selected,
+                                has_pending_rows,
+                            );
+                            if let Some(message) = out.toast {
+                                toast = Some(message);
+                            }
+                            if out.needs_more {
+                                request_more = true;
+                            }
+                        } else if tab.running {
+                            ui.centered_and_justified(|ui| {
+                                ui.spinner();
+                            });
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new("La tabla no devolvió datos")
+                                        .color(palette.muted),
+                                );
+                            });
+                        }
+                    }
+                }
+            });
+        if request_more
+            && tab.rx.is_some()
+            && !tab.result.as_ref().is_some_and(|r| r.truncated)
+        {
+            tab.want_rows = (tab.want_rows + PREFETCH_STEP).min(MAX_RESULT_ROWS);
+            ctx.request_repaint();
+        }
+
+        if let Some(message) = toast {
+            self.toast(ToastKind::Success, message);
+        }
+        match action {
+            Some(TableUiAction::Refresh) => self.refresh_tab_results(tab_id, ctx),
+            Some(TableUiAction::NewRow) => {
+                let data = self.tabs.iter().find(|tab| tab.id == tab_id).and_then(|tab| {
+                    let table = tab.table.clone()?;
+                    let columns = tab.result.as_ref()?.columns.clone();
+                    (!columns.is_empty()).then_some((table, columns))
+                });
+                if let Some((table, columns)) = data {
+                    self.row_editor = Some(RowEditor::insert(tab_id, table, columns));
+                }
+            }
+            Some(TableUiAction::EditRow(row_idx)) => {
+                let data = self.tabs.iter().find(|tab| tab.id == tab_id).and_then(|tab| {
+                    let table = tab.table.clone()?;
+                    let result = tab.result.as_ref()?;
+                    let row = result.rows.get(row_idx)?.clone();
+                    Some((table, result.columns.clone(), row))
+                });
+                if let Some((table, columns, row)) = data {
+                    match RowEditor::update(tab_id, table, columns, &row) {
+                        Ok(editor) => self.row_editor = Some(editor),
+                        Err(message) => self.toast(ToastKind::Error, message),
+                    }
+                }
+            }
+            Some(TableUiAction::DeleteRow(row_idx)) => {
+                let data = self.tabs.iter().find(|tab| tab.id == tab_id).and_then(|tab| {
+                    let table = tab.table.clone()?;
+                    let result = tab.result.as_ref()?;
+                    let row = result.rows.get(row_idx)?.clone();
+                    Some((table, result.columns.clone(), row))
+                });
+                if let Some((table, columns, row)) = data {
+                    match table::delete_sql(&table, &columns, &row) {
+                        Ok(sql) => {
+                            self.pending_row_delete = Some(PendingRowDelete {
+                                tab_id,
+                                table_label: table.display_name(),
+                                sql,
+                            });
+                        }
+                        Err(message) => self.toast(ToastKind::Error, message),
+                    }
+                }
+            }
+            Some(TableUiAction::NewColumn) => {
+                self.open_alter_table_for(
+                    profile_id,
+                    table.table_name.clone(),
+                    table.path.clone(),
+                    true,
+                    ctx,
+                );
+            }
+            Some(TableUiAction::AlterTable) => {
+                self.open_alter_table_for(
+                    profile_id,
+                    table.table_name.clone(),
+                    table.path.clone(),
+                    false,
+                    ctx,
+                );
+            }
+            None => {}
+        }
+    }
+
+    fn ui_row_editor(&mut self, ctx: &Context) {
+        let Some(mut editor) = self.row_editor.take() else {
+            return;
+        };
+        let palette = self.palette;
+        match editor.show(ctx, &palette) {
+            RowEditorAction::None => self.row_editor = Some(editor),
+            RowEditorAction::Cancel => {}
+            RowEditorAction::Execute { sql } => {
+                let tab_id = editor.tab_id;
+                let profile_id = self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .map(|tab| tab.profile_id.clone());
+                let connected = self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .is_some_and(|tab| !tab.running)
+                    && profile_id
+                        .as_ref()
+                        .and_then(|profile_id| self.sessions.get(profile_id))
+                        .is_some_and(|session| session.conn.is_some());
+                if !connected {
+                    editor.error = Some(
+                        "La conexión no está activa o la pestaña está ocupada".to_string(),
+                    );
+                    self.row_editor = Some(editor);
+                } else {
+                    self.run_tab_sql(tab_id, sql, ctx);
+                }
+            }
+        }
+    }
+
+    fn ui_confirm_row_delete(&mut self, ctx: &Context) {
+        let Some(pending) = self.pending_row_delete.as_ref() else {
+            return;
+        };
+        let palette = self.palette;
+        let table_label = pending.table_label.clone();
+        let sql = pending.sql.clone();
+        let mut confirm = false;
+        let mut cancel = false;
+        Window::new("Eliminar fila")
+            .id(Id::unique("confirm_row_delete"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.add_space(2.0);
+                ui.add(
+                    Label::new(
+                        RichText::new(format!(
+                            "¿Eliminar la fila seleccionada de «{table_label}»?"
+                        ))
+                        .color(palette.text),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(palette.editor_bg)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(3)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new(&sql)
+                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                    .color(palette.muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            Button::new(RichText::new("Eliminar").small().color(palette.danger))
+                                .stroke(Stroke::new(1.0, palette.danger))
+                                .corner_radius(3),
+                        )
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui
+                        .add(Button::new(RichText::new("Cancelar").small()).corner_radius(3))
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            let Some(pending) = self.pending_row_delete.take() else {
+                return;
+            };
+            let connected = self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == pending.tab_id)
+                .is_some_and(|tab| !tab.running)
+                && self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == pending.tab_id)
+                    .and_then(|tab| self.sessions.get(&tab.profile_id))
+                    .is_some_and(|session| session.conn.is_some());
+            if connected {
+                self.run_tab_sql(pending.tab_id, pending.sql, ctx);
+            } else {
+                self.toast(
+                    ToastKind::Error,
+                    "La conexión no está activa o la pestaña está ocupada",
+                );
+            }
+        } else if cancel {
+            self.pending_row_delete = None;
         }
     }
 
@@ -4339,6 +4937,8 @@ impl eframe::App for FerroApp {
         self.ui_dialog(&ctx);
         self.ui_picker(&ctx);
         self.ui_designer(&ctx);
+        self.ui_row_editor(&ctx);
+        self.ui_confirm_row_delete(&ctx);
         self.ui_shortcuts(&ctx);
         self.ui_toasts(&ctx);
     }
@@ -4378,6 +4978,42 @@ fn toolbar_button(
     )
     .on_hover_text(tooltip)
     .clicked()
+}
+
+fn table_toolbar_button(
+    ui: &mut Ui,
+    enabled: bool,
+    icon: Icon,
+    text: &str,
+    tooltip: &str,
+) -> bool {
+    let response = ui
+        .add_enabled(
+            enabled,
+            Button::new((icon_atom(icon), RichText::new(text).small())).corner_radius(3),
+        )
+        .on_hover_text(tooltip);
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.clicked()
+}
+
+fn table_text_button(ui: &mut Ui, enabled: bool, text: &str, tooltip: &str) -> bool {
+    let response = ui
+        .add_enabled(
+            enabled,
+            Button::new(RichText::new(text).small()).corner_radius(3),
+        )
+        .on_hover_text(tooltip);
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.clicked()
 }
 
 fn icon_button(ui: &mut Ui, enabled: bool, icon: Icon, tooltip: &str) -> bool {
@@ -4567,16 +5203,30 @@ fn draw_tree(
                     );
                 });
 
-            let name_response = ui.add(
-                Label::new(RichText::new(&tree_node.node.name).color(palette.text))
-                    .truncate()
-                    .sense(Sense::click()),
-            );
+            let name_response = ui
+                .add(
+                    Label::new(RichText::new(&tree_node.node.name).color(palette.text))
+                        .truncate()
+                        .sense(Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if name_response.hovered() {
+                ui.painter().rect_filled(
+                    name_response.rect.expand2(egui::vec2(5.0, 1.5)),
+                    3.0,
+                    palette.accent_soft,
+                );
+            }
             if name_response.clicked() {
                 actions.push(TreeAction::SelectSession(profile_id.to_string()));
             }
             if name_response.double_clicked() {
-                if let Some(preview) = &tree_node.node.preview {
+                if driver_kind.is_sql() && tree_node.node.kind == ObjectKind::Table {
+                    actions.push(TreeAction::OpenTable {
+                        profile_id: profile_id.to_string(),
+                        node: tree_node.node.clone(),
+                    });
+                } else if let Some(preview) = &tree_node.node.preview {
                     actions.push(TreeAction::OpenPreview {
                         profile_id: profile_id.to_string(),
                         title: tree_node.node.name.clone(),
@@ -4595,7 +5245,12 @@ fn draw_tree(
                     ObjectKind::Table | ObjectKind::View | ObjectKind::Collection
                 ) && ui.button("Ver datos").clicked()
                 {
-                    if let Some(preview) = &tree_node.node.preview {
+                    if driver_kind.is_sql() && tree_node.node.kind == ObjectKind::Table {
+                        actions.push(TreeAction::OpenTable {
+                            profile_id: profile_id.to_string(),
+                            node: tree_node.node.clone(),
+                        });
+                    } else if let Some(preview) = &tree_node.node.preview {
                         actions.push(TreeAction::OpenPreview {
                             profile_id: profile_id.to_string(),
                             title: tree_node.node.name.clone(),

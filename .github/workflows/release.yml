@@ -1,6 +1,9 @@
 name: Release
 
 on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
   push:
     tags:
       - "v*"
@@ -10,11 +13,57 @@ permissions:
   contents: write
 
 jobs:
+  prepare:
+    name: Preparar versión y tag
+    if: >-
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'master')) ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      target: ${{ steps.meta.outputs.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
+
+      - name: Resolver versión y tag
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+          TARGET_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
+            version="${REF_NAME#v}"
+            tag="${REF_NAME}"
+          else
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+            tag="v${version}-build.${RUN_NUMBER}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "target=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Versión: ${version}"
+          echo "Tag: ${tag}"
+          echo "Target: ${TARGET_SHA}"
+
   linux:
     name: Paquetes Linux (deb, rpm, tar.gz, AppImage)
+    needs: prepare
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
 
       - name: Dependencias de sistema
         run: |
@@ -28,18 +77,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Resolver versión
-        id: version
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            version="${GITHUB_REF_NAME#v}"
-          else
-            version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          fi
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "Versión: ${version}"
-
       - name: Compilar release
         run: cargo build --release --locked
 
@@ -47,18 +84,20 @@ jobs:
         env:
           STRICT: "1"
           FORMATS: tar deb rpm
-        run: bash scripts/package-linux.sh "${{ steps.version.outputs.version }}" dist
+        run: bash scripts/package-linux.sh "${{ needs.prepare.outputs.version }}" dist
 
       - name: Empaquetar AppImage
-        run: bash scripts/package-appimage.sh "${{ steps.version.outputs.version }}" dist
+        run: bash scripts/package-appimage.sh "${{ needs.prepare.outputs.version }}" dist
 
       - name: Verificar artefactos
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           ls -lh dist
-          test -f "dist/dbruster-${{ steps.version.outputs.version }}-linux-x64.tar.gz"
-          test -f "dist/dbruster_${{ steps.version.outputs.version }}_amd64.deb"
+          test -f "dist/dbruster-${VERSION}-linux-x64.tar.gz"
+          test -f "dist/dbruster_${VERSION}_amd64.deb"
           test -n "$(find dist -name '*.rpm' -type f | head -n1)"
-          test -f "dist/dbruster-${{ steps.version.outputs.version }}-linux-x64.AppImage"
+          test -f "dist/dbruster-${VERSION}-linux-x64.AppImage"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -68,25 +107,16 @@ jobs:
 
   windows:
     name: Paquetes Windows (zip portable + instalador)
+    needs: prepare
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Resolver versión
-        id: version
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            version="${GITHUB_REF_NAME#v}"
-          else
-            version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          fi
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "Versión: ${version}"
 
       - name: Compilar release
         run: cargo build --release --locked
@@ -101,12 +131,14 @@ jobs:
 
       - name: Empaquetar zip e instalador
         shell: pwsh
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -Version "${{ steps.version.outputs.version }}" -OutDir dist
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -Version "${{ needs.prepare.outputs.version }}" -OutDir dist
 
       - name: Verificar artefactos
         shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          $version = "${{ steps.version.outputs.version }}"
+          $version = $env:VERSION
           $zip = "dist/dbruster-$version-windows-x64.zip"
           $setup = "dist/dbruster-$version-windows-x64-setup.exe"
           Get-ChildItem dist | Format-Table Name, Length
@@ -121,8 +153,7 @@ jobs:
 
   publish:
     name: Publicar GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows]
+    needs: [prepare, linux, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -130,12 +161,19 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Crear release
+      - name: Crear o actualizar release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET_SHA: ${{ needs.prepare.outputs.target }}
         run: |
           ls -lh artifacts
-          gh release create "${GITHUB_REF_NAME}" artifacts/* \
-            --title "DbRuster ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" artifacts/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" artifacts/* \
+              --target "${TARGET_SHA}" \
+              --title "DbRuster ${RELEASE_TAG}" \
+              --generate-notes
+          fi
